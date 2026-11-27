@@ -61,6 +61,15 @@
 - **به‌روزرسانی:** منوی Help › Check for updates آخرین release گیت‌هاب را می‌خواند (`net::latest_release_tag`) و با `net::is_newer_version` مقایسه می‌کند.
 - **Refresh address:** آدرس جدید اول probe می‌شود؛ اگر حجم فرق کند یا resume از دست برود پذیرفته نمی‌شود (`apply_refreshed_address`).
 
+## هدرهای دانلود (شبیه Firefox)
+
+همه‌ی درخواست‌های دانلود HTTP/HTTPS از `net::get` رد می‌شوند و هدرهای Firefox ویندوز را می‌فرستند: `User-Agent`، `Accept`، `Accept-Language`، `Connection`، `Upgrade-Insecure-Requests` و فقط روی HTTPS هدرهای `Sec-Fetch-*`. مقدار `Sec-Fetch-Site` بدون Referer برابر `none` است و با Referer برابر `same-origin` یا `cross-site` (حالت `same-site` تشخیص داده نمی‌شود).
+
+- `Accept-Encoding` عمداً `identity` است، چون پاسخ فشرده جایگاه بایت‌ها در `Range` (ادامه و دانلود چندبخشی) را خراب می‌کند.
+- ترتیب تعیین `User-Agent`: مقدار ارسالی افزونه‌ی مرورگر، سپس تنظیم دستی کاربر، سپس ثابت `USER_AGENT`. مقدار افزونه حفظ می‌شود چون بعضی کوکی‌ها به آن وابسته‌اند.
+- نسخه‌ی Firefox فقط در ثابت `USER_AGENT` است و باید دستی به‌روز شود.
+- اثر انگشت TLS و HTTP/1.1 مثل Firefox نیست؛ بعضی محافظ‌های ضدربات هنوز تفاوت را تشخیص می‌دهند.
+
 ## قرارداد HTTP محلی (`localhost:6800`)
 
 | مسیر | متد | توضیح |

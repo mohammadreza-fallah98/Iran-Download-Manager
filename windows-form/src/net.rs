@@ -4,7 +4,18 @@ use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) IranDownloadManager/0.1";
+/// Latest Firefox release for Windows; bump both version numbers together.
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0";
+
+/// Headers Firefox sends when it opens a link. `Accept-Encoding` stays `identity` on purpose:
+/// a compressed answer would break the byte offsets used by `Range` (resume and parts).
+const FIREFOX_HEADERS: &[(&str, &str)] = &[
+    ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    ("Accept-Language", "en-US,en;q=0.5"),
+    ("Accept-Encoding", "identity"),
+    ("Connection", "keep-alive"),
+    ("Upgrade-Insecure-Requests", "1"),
+];
 const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024;
 
 static AGENT: RwLock<Option<ureq::Agent>> = RwLock::new(None);
@@ -58,10 +69,17 @@ pub fn auth_header(url: &str) -> Option<String> {
 /// A GET request with the saved login (if any) already attached.
 pub fn get(url: &str) -> ureq::Request {
     let mut req = agent_for(url).get(url);
+    for (name, value) in FIREFOX_HEADERS {
+        req = req.set(name, value);
+    }
+    let extra = get_extra(url);
+    // Firefox sends the Sec-Fetch headers only to secure addresses.
+    if url.starts_with("https://") {
+        req = req.set("Sec-Fetch-Dest", "document").set("Sec-Fetch-Mode", "navigate").set("Sec-Fetch-Site", fetch_site(url, &extra.referer)).set("Sec-Fetch-User", "?1");
+    }
     if let Some(a) = auth_header(url) {
         req = req.set("Authorization", &a);
     }
-    let extra = get_extra(url);
     if !extra.referer.is_empty() {
         req = req.set("Referer", &extra.referer);
     }
@@ -72,6 +90,18 @@ pub fn get(url: &str) -> ureq::Request {
         req = req.set("User-Agent", &extra.user_agent);
     }
     req
+}
+
+/// `Sec-Fetch-Site` value: `none` for a typed address, otherwise how the referrer relates to the target.
+fn fetch_site(url: &str, referer: &str) -> &'static str {
+    let origin = |u: &str| u.split_once("://").map(|(scheme, rest)| format!("{scheme}://{}", rest.split(['/', '?', '#']).next().unwrap_or(rest)).to_ascii_lowercase());
+    if referer.is_empty() {
+        "none"
+    } else if origin(url) == origin(referer) {
+        "same-origin"
+    } else {
+        "cross-site"
+    }
 }
 
 static USER_AGENT_OVERRIDE: RwLock<String> = RwLock::new(String::new());
@@ -407,6 +437,24 @@ mod tests {
         set_extra(" http://x.test/a.mp4 ", Extra { referer: "http://x.test/".into(), cookies: "a=1".into(), user_agent: String::new() });
         assert_eq!(get_extra("http://x.test/a.mp4").cookies, "a=1");
         assert_eq!(get_extra("http://x.test/other.mp4").referer, "");
+    }
+
+    #[test]
+    fn get_sends_firefox_headers() {
+        let req = get("https://headers.test/a.zip");
+        assert!(USER_AGENT.contains("Firefox/"));
+        assert_eq!(req.header("Accept-Encoding"), Some("identity"));
+        assert_eq!(req.header("Accept-Language"), Some("en-US,en;q=0.5"));
+        assert_eq!(req.header("Sec-Fetch-Site"), Some("none"));
+        assert_eq!(get("http://headers.test/a.zip").header("Sec-Fetch-Mode"), None);
+    }
+
+    #[test]
+    fn fetch_site_compares_origins() {
+        assert_eq!(fetch_site("https://a.com/f.zip", ""), "none");
+        assert_eq!(fetch_site("https://a.com/f.zip", "https://A.com/page"), "same-origin");
+        assert_eq!(fetch_site("https://a.com/f.zip", "https://b.com/"), "cross-site");
+        assert_eq!(fetch_site("https://a.com/f.zip", "http://a.com/"), "cross-site");
     }
 
     #[test]
