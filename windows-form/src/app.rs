@@ -315,6 +315,18 @@ fn run_after_download(command: &str, path: &Path) {
 }
 
 /// Opens (or saves to) a file chosen in the Windows file dialog.
+/// Every distinct download address found in free text, in order of appearance.
+fn urls_in_text(text: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || c == '"' || c == '<' || c == '>') {
+        let w = word.trim_matches(|c| c == ',' || c == ';');
+        if net::looks_like_url(w) && !urls.iter().any(|u| u == w) {
+            urls.push(w.to_string());
+        }
+    }
+    urls
+}
+
 fn pick_file(save: bool, default_name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -324,7 +336,7 @@ fn pick_file(save: bool, default_name: &str) -> Option<PathBuf> {
         let script = format!(
             "Add-Type -AssemblyName System.Windows.Forms; \
              $f = New-Object System.Windows.Forms.{class}; \
-             $f.Filter = 'Download list (*.json)|*.json|All files (*.*)|*.*'; \
+             $f.Filter = 'Download list (*.json)|*.json|Text file, one link per line (*.txt)|*.txt|All files (*.*)|*.*'; \
              $f.FileName = '{}'; \
              if ($f.ShowDialog() -eq 'OK') {{ Write-Output $f.FileName }}",
             default_name.replace('\'', "''")
@@ -924,6 +936,14 @@ impl App {
                     self.import_list();
                     ui.close_menu();
                 }
+                if ui.button(tr("Export links to clipboard")).clicked() {
+                    self.export_to_clipboard();
+                    ui.close_menu();
+                }
+                if ui.button(tr("Import links from clipboard")).clicked() {
+                    self.import_from_clipboard();
+                    ui.close_menu();
+                }
                 ui.separator();
                 if ui.button(tr("Exit")).clicked() {
                     self.really_exit = true;
@@ -1404,13 +1424,13 @@ impl App {
     /// Adds every address found in the clipboard text to the queue (nothing starts).
     fn add_batch_from_clipboard(&mut self) {
         let text = self.clipboard.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default();
-        let mut urls: Vec<String> = Vec::new();
-        for word in text.split(|c: char| c.is_whitespace() || c == '"' || c == '<' || c == '>') {
-            let w = word.trim_matches(|c| c == ',' || c == ';');
-            if net::looks_like_url(w) && !urls.iter().any(|u| u == w) {
-                urls.push(w.to_string());
-            }
-        }
+        let (added, skipped) = self.add_urls(urls_in_text(&text), "Added from clipboard", true);
+        self.view = View::Queue(MAIN_QUEUE_ID);
+        self.notice = Some(if added == 0 && skipped == 0 { "No download addresses were found in the clipboard.".to_string() } else { format!("{added} address(es) added to the queue, {skipped} already in the list.") });
+    }
+
+    /// Adds new stopped downloads for the addresses; returns (added, already listed).
+    fn add_urls(&mut self, urls: Vec<String>, description: &str, in_queue: bool) -> (usize, usize) {
         let (mut added, mut skipped) = (0, 0);
         for url in urls {
             if self.downloads.iter().any(|h| h.d.lock().unwrap().url == url) {
@@ -1420,19 +1440,39 @@ impl App {
             let name = stream_file_name(&url, &net::file_name_from_url(&url));
             let category = Category::for_file(&name);
             let dir = self.settings.folder_for(category);
-            let h = self.new_download(&url, &name, category, dir, "Added from clipboard".into(), None);
-            h.d.lock().unwrap().in_queue = true;
+            let h = self.new_download(&url, &name, category, dir, description.into(), None);
+            h.d.lock().unwrap().in_queue = in_queue;
             added += 1;
         }
-        self.view = View::Queue(MAIN_QUEUE_ID);
-        self.notice = Some(if added == 0 && skipped == 0 { "No download addresses were found in the clipboard.".to_string() } else { format!("{added} address(es) added to the queue, {skipped} already in the list.") });
+        (added, skipped)
+    }
+
+    fn export_to_clipboard(&mut self) {
+        let urls: Vec<String> = self.downloads.iter().map(|h| h.d.lock().unwrap().url.clone()).collect();
+        let text = urls.join("\r\n");
+        let copied = self.clipboard.as_mut().is_some_and(|c| c.set_text(text.clone()).is_ok());
+        if copied {
+            // Our own copy must not be picked up by the clipboard watcher
+            self.last_clip = text;
+        }
+        self.notice = Some(if copied { format!("{} link(s) copied to the clipboard.", urls.len()) } else { "Export failed: the clipboard is not available.".to_string() });
+    }
+
+    fn import_from_clipboard(&mut self) {
+        let text = self.clipboard.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default();
+        let (added, skipped) = self.add_urls(urls_in_text(&text), "Imported from clipboard", false);
+        self.notice = Some(format!("{added} download(s) imported, {skipped} already in the list."));
     }
 
     fn export_list(&mut self) {
         let Some(path) = pick_file(true, "downloads-export.json") else { return };
         let list: Vec<Download> = self.downloads.iter().map(|h| h.d.lock().unwrap().clone()).collect();
-        let body = serde_json::json!({ "version": 1, "downloads": list });
-        self.notice = Some(match serde_json::to_string_pretty(&body).map_err(|e| e.to_string()).and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string())) {
+        let body = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) {
+            Ok(list.iter().map(|d| format!("{}\r\n", d.url)).collect())
+        } else {
+            serde_json::to_string_pretty(&serde_json::json!({ "version": 1, "downloads": list })).map_err(|e| e.to_string())
+        };
+        self.notice = Some(match body.and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string())) {
             Ok(()) => format!("{} download(s) exported to {}", list.len(), path.display()),
             Err(e) => format!("Export failed: {e}"),
         });
@@ -1444,7 +1484,21 @@ impl App {
         struct Export {
             downloads: Vec<Download>,
         }
-        let parsed = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<Export>(&t).map_err(|e| e.to_string()));
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.notice = Some(format!("Import failed: {e}"));
+                return;
+            }
+        };
+        let text = text.trim_start_matches('\u{feff}');
+        // Anything that is not our JSON export is read as a plain list of addresses
+        if !text.trim_start().starts_with('{') {
+            let (added, skipped) = self.add_urls(urls_in_text(text), "Imported from text file", false);
+            self.notice = Some(format!("{added} download(s) imported, {skipped} already in the list."));
+            return;
+        }
+        let parsed = serde_json::from_str::<Export>(text).map_err(|e| e.to_string());
         let list = match parsed {
             Ok(e) => e.downloads,
             Err(e) => {
@@ -2762,5 +2816,16 @@ impl eframe::App for App {
         }
         std::thread::sleep(Duration::from_millis(300));
         self.save_state();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_in_text_reads_one_link_per_line_without_duplicates() {
+        let text = "https://c.com/a.mp4\r\n\r\nnot a link\r\nhttps://c.com/b.mp4\r\nhttps://c.com/a.mp4";
+        assert_eq!(urls_in_text(text), ["https://c.com/a.mp4", "https://c.com/b.mp4"]);
     }
 }

@@ -273,6 +273,8 @@ const TEXTS: &[(&str, &str)] = &[
     ("Add batch download from clipboard", "افزودن گروهی از کلیپ‌بورد"),
     ("Export list...", "خروجی گرفتن از لیست..."),
     ("Import list...", "وارد کردن لیست..."),
+    ("Export links to clipboard", "کپی لینک‌ها در کلیپ‌بورد"),
+    ("Import links from clipboard", "وارد کردن لینک‌ها از کلیپ‌بورد"),
     ("Run site grabber", "اجرای گرابر سایت"),
     ("Exit", "خروج"),
     ("Download now", "دانلود کن"),
