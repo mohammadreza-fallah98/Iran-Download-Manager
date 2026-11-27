@@ -348,6 +348,8 @@ const TEXTS: &[(&str, &str)] = &[
     ("Refresh download address...", "بازیابی آدرس دانلود..."),
     ("Add to queue", "افزودن به صف"),
     ("Remove from queue", "حذف از صف"),
+    ("Clear", "پاک‌سازی"),
+    ("Delete all downloads in this queue from the list", "حذف همه‌ی دانلودهای این صف از لیست"),
     ("Move to queue", "انتقال به صف"),
     ("Copy URL", "کپی آدرس"),
     ("Move / Rename", "جابه‌جایی / تغییر نام"),

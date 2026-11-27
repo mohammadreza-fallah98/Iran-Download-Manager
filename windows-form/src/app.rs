@@ -654,6 +654,10 @@ impl App {
         }
     }
 
+    fn queue_download_ids(&self, queue_id: u32) -> Vec<u64> {
+        self.downloads.iter().filter_map(|h| { let d = h.d.lock().unwrap(); (d.in_queue && d.queue_id == queue_id).then_some(d.id) }).collect()
+    }
+
     fn delete_queue(&mut self, id: u32) {
         if id == MAIN_QUEUE_ID {
             return;
@@ -1131,6 +1135,10 @@ impl App {
                     if id != MAIN_QUEUE_ID && ui.small_button(tr("Delete")).on_hover_text(tr("Delete this queue; its files go back to the main queue")).clicked() {
                         self.delete_queue(id);
                     }
+                    let ids = self.queue_download_ids(id);
+                    if ui.add_enabled(!ids.is_empty(), egui::Button::new(tr("Clear")).small()).on_hover_text(tr("Delete all downloads in this queue from the list")).clicked() {
+                        self.confirm_delete = Some((ids, false));
+                    }
                 }
             });
         }
@@ -1271,7 +1279,9 @@ impl App {
         }
         let index_of = |id: u64| rows.iter().position(|d| d.id == id);
         if let Some((id, add)) = clicked {
-            match (clicked_shift, self.last_clicked.and_then(index_of), index_of(id)) {
+            // Without an earlier click, the range starts at the first selected row on screen
+            let anchor = self.last_clicked.and_then(index_of).or_else(|| rows.iter().position(|d| self.selected.contains(&d.id)));
+            match (clicked_shift, anchor, index_of(id)) {
                 // Shift+click selects the whole range from the last clicked row
                 (true, Some(a), Some(b)) => {
                     if !add {
@@ -1295,7 +1305,8 @@ impl App {
             }
         }
         // Drag over the rows with the mouse: everything between the first row and the one under the pointer
-        if let Some(id) = drag_start {
+        // A press with Shift must keep the earlier anchor, otherwise the range collapses to one row
+        if let Some(id) = drag_start.filter(|_| !ui.input(|i| i.modifiers.shift)) {
             self.drag_anchor = Some(id);
             self.last_clicked = Some(id);
         }
@@ -2567,7 +2578,7 @@ impl App {
         if let Some((ids, with_files)) = &mut self.confirm_delete {
             let mut answer = None;
             egui::Window::new(tr("Confirm")).collapsible(false).resizable(false).constrain(true).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label(format!("Are you sure you want to delete {} selected download(s) from the list?", ids.len()));
+                ui.label(format!("Are you sure you want to delete {} download(s) from the list?", ids.len()));
                 ui.checkbox(with_files, "Also delete finished files from disk");
                 ui.horizontal(|ui| {
                     if ui.button(tr("  Yes  ")).clicked() {
