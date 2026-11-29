@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
+mod popup;
 mod queue_window;
 use queue_window::QueueWindow;
 
@@ -722,7 +723,7 @@ impl App {
         let target = *target;
         let mut ok = false;
         let mut cancel = false;
-        egui::Window::new(if target.is_some() { "Rename queue" } else { "New queue" }).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "queue_edit", if target.is_some() { tr("Rename") } else { tr("New queue") }, 320.0, |ui| {
             let r = ui.add_sized([280.0, 22.0], egui::TextEdit::singleline(name).hint_text(tr("Queue name")));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 ok = true;
@@ -733,6 +734,7 @@ impl App {
                 cancel = ui.button(tr("Cancel")).clicked();
             });
         });
+        cancel |= closed;
         if cancel {
             self.queue_edit = None;
         } else if ok {
@@ -885,10 +887,11 @@ impl App {
         self.quota_last_total = total;
         if self.quota_hit {
             let mut ok = false;
-            egui::Window::new(tr("Download limit reached")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, "quota_hit", tr("Download limit reached"), 420.0, |ui| {
                 ui.label(format!("{} MB were downloaded in the last {} hour(s). Downloads were stopped.", self.settings.quota.megabytes, self.settings.quota.hours));
                 ok = ui.button(tr("OK")).clicked();
             });
+            ok |= closed;
             if ok {
                 self.quota_hit = false;
                 self.quota_window_start = now;
@@ -914,10 +917,11 @@ impl App {
         if let Some((action, force, started)) = self.power_countdown {
             let left = POWER_COUNTDOWN_SECS.saturating_sub(started.elapsed().as_secs());
             let mut cancel = false;
-            egui::Window::new(tr("Downloads finished")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, "countdown", tr("Downloads finished"), 380.0, |ui| {
                 ui.label(format!("The computer will do: {} in {left} seconds.", action.label()));
                 cancel = ui.button(tr("Cancel")).clicked();
             });
+            cancel |= closed;
             if cancel {
                 self.power_countdown = None;
                 self.after_all = AfterAll::Nothing;
@@ -1668,11 +1672,12 @@ impl App {
     fn notice_dialog(&mut self, ctx: &egui::Context) {
         let Some(text) = &self.notice else { return };
         let mut ok = false;
-        egui::Window::new(tr("Iran Download Manager")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "notice", tr("Iran Download Manager"), 440.0, |ui| {
             ui.label(text);
             ui.add_space(6.0);
             ok = ui.button(tr("    OK    ")).clicked();
         });
+        ok |= closed;
         if ok {
             self.notice = None;
         }
@@ -1720,7 +1725,7 @@ impl App {
         let Some(r) = &mut self.rename_dlg else { return };
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new(tr("Move / Rename")).collapsible(false).resizable(false).constrain(true).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "rename", tr("Move / Rename"), 560.0, |ui| {
             egui::Grid::new("rename").num_columns(3).spacing([10.0, 8.0]).show(ui, |ui| {
                 ui.label(tr("File name"));
                 ui.add_sized([400.0, 22.0], egui::TextEdit::singleline(&mut r.name));
@@ -1744,6 +1749,7 @@ impl App {
                 cancel = ui.button(tr("Cancel")).clicked();
             });
         });
+        cancel |= closed;
         if cancel {
             self.rename_dlg = None;
         } else if apply {
@@ -1759,7 +1765,7 @@ impl App {
         let id = *id;
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new(tr("Refresh download address")).collapsible(false).resizable(false).constrain(true).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "refresh", tr("Refresh download address"), 560.0, |ui| {
             ui.label(tr("Paste the new address of this file. Already downloaded parts are kept."));
             ui.add_sized([520.0, 22.0], egui::TextEdit::singleline(url).hint_text(tr("https://")));
             ui.add_space(6.0);
@@ -1768,6 +1774,7 @@ impl App {
                 cancel = ui.button(tr("Cancel")).clicked();
             });
         });
+        cancel |= closed;
         if cancel {
             self.refresh_dlg = None;
         } else if apply {
@@ -1789,7 +1796,7 @@ impl App {
         let queues = self.settings.queues.clone();
         let mut ok = false;
         let mut skip = false;
-        egui::Window::new(tr("Add to queue")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "queue_pick", tr("Add to queue"), 340.0, |ui| {
             ui.label(format!("{} {}", ids.len(), tr("file(s) were added to a queue. Choose the queue:")));
             egui::ComboBox::from_id_salt("queue_pick").selected_text(queues.iter().find(|q| q.id == *target).map(|q| tr(&q.name)).unwrap_or_default()).show_ui(ui, |ui| {
                 for q in &queues {
@@ -1802,6 +1809,7 @@ impl App {
                 skip = ui.button(tr("Keep in the main queue")).clicked();
             });
         });
+        if closed { self.queue_pick = None; return; }
         if ok {
             let (ids, target) = self.queue_pick.take().unwrap();
             for id in ids {
@@ -1878,7 +1886,7 @@ impl App {
         };
         let d = h.d.lock().unwrap().clone();
         let mut open = true;
-        egui::Window::new(tr("Properties")).open(&mut open).collapsible(false).resizable(false).constrain(true).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "props", tr("Properties"), 560.0, |ui| {
             egui::Grid::new("props").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                 let row = |ui: &mut egui::Ui, k: &str, v: String| {
                     ui.label(RichText::new(k).strong());
@@ -1899,6 +1907,7 @@ impl App {
                 row(ui, "Description", d.description.clone());
             });
         });
+        if closed { open = false; }
         if !open {
             self.props = None;
         }
@@ -1925,7 +1934,7 @@ impl App {
         let Some(url) = &mut self.add_url else { return };
         let mut ok = false;
         let mut cancel = false;
-        egui::Window::new(tr("Enter new address to download")).collapsible(false).resizable(false).constrain(true).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "add_url", tr("Enter new address to download"), 540.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr("Address:"));
                 let r = ui.add(egui::TextEdit::singleline(url).desired_width(420.0).hint_text(tr("https://")));
@@ -1939,6 +1948,7 @@ impl App {
                 cancel = ui.button(tr("Cancel")).clicked();
             });
         });
+        cancel |= closed;
         if ok && net::looks_like_url(url) {
             let u = url.clone();
             self.add_url = None;
@@ -2093,7 +2103,7 @@ impl App {
             let mut cancel = false;
             let d = h.d.lock().unwrap().clone();
             let pct = d.progress().map(|p| format!("{:.0}% ", p * 100.0)).unwrap_or_default();
-            egui::Window::new(format!("{pct}{}", d.file_name)).id(egui::Id::new(("progress", id))).open(&mut open).collapsible(true).resizable(false).constrain(true).default_width(480.0).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, ("progress", id), format!("{pct}{}", d.file_name), 500.0, |ui| {
                 ui.horizontal(|ui| {
                     let done_tab = self.progress_tab_done.contains(&id);
                     let limiter = self.progress_tab_limiter.contains(&id) && !done_tab;
@@ -2209,6 +2219,7 @@ impl App {
                     }
                 }
             });
+            if closed { open = false; }
             if toggle {
                 if d.is_running() { engine::stop(&h) } else { engine::start(&h) }
             }
@@ -2289,7 +2300,7 @@ impl App {
         let Some((s, tab)) = &mut self.options else { return };
         let mut result = None;
         let mut window_open = true;
-        egui::Window::new(tr("Options")).open(&mut window_open).collapsible(false).resizable(false).constrain(true).default_width(900.0).min_width(900.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "options", tr("Options"), 920.0, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(tab, OptionsTab::General, tr("General"));
                 ui.selectable_value(tab, OptionsTab::Connection, tr("Connection"));
@@ -2598,6 +2609,7 @@ impl App {
                 }
             });
         });
+        if closed { window_open = false; }
         if !window_open && result.is_none() {
             result = Some(false);
         }
@@ -2639,7 +2651,7 @@ impl App {
         }
         let mut open = true;
         let mut add: Option<bool> = None;
-        egui::Window::new(tr("Grabber")).open(&mut open).default_width(640.0).constrain(true).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "grabber", tr("Grabber"), 660.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr("Start page"));
                 ui.add(egui::TextEdit::singleline(&mut g.page).desired_width(420.0).hint_text(tr("https://")));
@@ -2698,6 +2710,7 @@ impl App {
                 });
             }
         });
+        if closed { open = false; }
         if let Some(now) = add {
             let g = self.grabber.as_ref().unwrap();
             let page = g.page.trim().to_string();
@@ -2733,7 +2746,7 @@ impl App {
         }
         if let Some((ids, with_files)) = &mut self.confirm_delete {
             let mut answer = None;
-            egui::Window::new(tr("Confirm")).collapsible(false).resizable(false).constrain(true).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, "confirm", tr("Confirm"), 440.0, |ui| {
                 ui.label(format!("{} ({})", tr("Delete the selected downloads from the list?"), ids.len()));
                 ui.checkbox(with_files, tr("Also delete finished files from disk"));
                 ui.checkbox(&mut self.delete_remember, tr("Remember my choice and do not ask again"));
@@ -2745,11 +2758,12 @@ impl App {
                         answer = Some(false);
                     }
                 });
+                // Enter presses the default button, unless another button was just clicked
+                if answer.is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    answer = Some(true);
+                }
             });
-            // Enter presses the default button, unless another button was just clicked
-            if answer.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                answer = Some(true);
-            }
+            if closed { answer = Some(false); }
             match answer {
                 Some(true) => {
                     let (ids, with_files) = self.confirm_delete.take().unwrap();
@@ -2769,21 +2783,23 @@ impl App {
         if self.tell_friend {
             let mut open = true;
             let message = "I use Iran Download Manager to download files faster, with pause and resume. Give it a try!";
-            egui::Window::new(tr("Tell a Friend")).open(&mut open).collapsible(false).resizable(false).constrain(true).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, "tell", tr("Tell a Friend"), 440.0, |ui| {
                 ui.label(message);
                 if ui.button(tr("Copy message")).clicked() {
                     ui.ctx().copy_text(message.to_string());
                 }
             });
+            if closed { open = false; }
             self.tell_friend = open;
         }
         if self.about {
             let mut open = true;
-            egui::Window::new(tr("About")).open(&mut open).collapsible(false).resizable(false).constrain(true).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, "about", tr("About"), 440.0, |ui| {
                 ui.heading(tr("Iran Download Manager"));
-                ui.label(tr("Version 0.1"));
+                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.label(tr("Splits each file into parts and downloads them at the same time, with pause and resume, categories, a queue, a scheduler and a speed limiter."));
             });
+            if closed { open = false; }
             self.about = open;
         }
     }

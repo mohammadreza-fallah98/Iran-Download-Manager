@@ -137,8 +137,9 @@ impl App {
         }
         let mut open = true;
         let mut close = false;
-        egui::Window::new(tr("Scheduler")).open(&mut open).collapsible(false).resizable(false).constrain(true).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).show(ctx, |ui| {
-            ui.horizontal_top(|ui| {
+        let closed = popup::dialog(ctx, "scheduler", tr("Scheduler"), 750.0, |ui| {
+            // A fixed height: the vertical separator would otherwise grow with the window, and the window with it
+            ui.allocate_ui_with_layout(egui::vec2(730.0, 460.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(190.0);
                     ui.set_min_height(430.0);
@@ -197,6 +198,7 @@ impl App {
                 close = ui.button(tr("Close")).clicked();
             });
         });
+        if closed { open = false; }
         if open && !close {
             self.queue_window = Some(w);
         } else {
