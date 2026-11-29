@@ -353,14 +353,72 @@ pub static USE_SERVER_DATE: AtomicBool = AtomicBool::new(false);
 /// The queue every download without an explicit queue belongs to.
 pub const MAIN_QUEUE_ID: u32 = 0;
 
+/// When a queue starts and stops by itself, and what happens after its last file.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct QueueSchedule {
+    /// 0 means the global setting.
+    pub max_at_once: u32,
+    /// False: the start time fires once. True: on the chosen days, optionally repeating.
+    pub periodic: bool,
+    pub start_on_launch: bool,
+    pub start_enabled: bool,
+    pub start_at: String,
+    pub repeat_enabled: bool,
+    pub repeat_hours: u32,
+    pub repeat_minutes: u32,
+    /// Bit 0 is Saturday.
+    pub days: u8,
+    pub stop_enabled: bool,
+    pub stop_at: String,
+    pub retry_enabled: bool,
+    pub retries: u32,
+    pub open_enabled: bool,
+    pub open_file: String,
+    pub disconnect: bool,
+    pub exit_app: bool,
+    pub power_enabled: bool,
+    pub power_action: u8,
+    pub force: bool,
+}
+
+impl Default for QueueSchedule {
+    fn default() -> Self {
+        QueueSchedule {
+            max_at_once: 0, periodic: false, start_on_launch: false, start_enabled: false, start_at: "02:00".into(),
+            repeat_enabled: false, repeat_hours: 2, repeat_minutes: 0, days: 0x7F, stop_enabled: false, stop_at: "08:00".into(),
+            retry_enabled: false, retries: 10, open_enabled: false, open_file: String::new(), disconnect: false,
+            exit_app: false, power_enabled: false, power_action: 0, force: false,
+        }
+    }
+}
+
+impl QueueSchedule {
+    /// `day` counts from Saturday = 0; `since_start` is the minutes since the queue was last started.
+    pub fn should_start(&self, time: &str, day: u32, since_start: Option<u64>) -> bool {
+        if self.periodic && self.days & (1 << day) == 0 {
+            return false;
+        }
+        let interval = u64::from(self.repeat_hours) * 60 + u64::from(self.repeat_minutes);
+        let repeat = self.periodic && self.repeat_enabled && interval > 0 && since_start.is_some_and(|m| m >= interval);
+        repeat || (self.start_enabled && time == self.start_at.trim())
+    }
+
+    pub fn should_stop(&self, time: &str) -> bool {
+        self.stop_enabled && time == self.stop_at.trim()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct QueueDef {
     pub id: u32,
     pub name: String,
+    #[serde(default)]
+    pub schedule: QueueSchedule,
 }
 
 fn default_queues() -> Vec<QueueDef> {
-    vec![QueueDef { id: MAIN_QUEUE_ID, name: "Main download queue".into() }]
+    vec![QueueDef { id: MAIN_QUEUE_ID, name: "Main download queue".into(), schedule: QueueSchedule::default() }]
 }
 
 /// Login for sites that ask for a user name and password. On disk only `pass_enc` (DPAPI) is stored.
@@ -556,9 +614,23 @@ impl Settings {
     }
 
     /// Adds a queue and returns its id.
+    /// Moves the old single scheduler (before per-queue schedules) to the main queue, once.
+    pub fn migrate_schedule(&mut self) {
+        let (start, stop) = (self.start_at_enabled, self.stop_at_enabled);
+        if let Some(q) = self.queues.iter_mut().find(|q| q.id == MAIN_QUEUE_ID).filter(|_| start || stop) {
+            q.schedule.periodic = true;
+            q.schedule.start_enabled = start;
+            q.schedule.start_at = self.start_at.clone();
+            q.schedule.stop_enabled = stop;
+            q.schedule.stop_at = self.stop_at.clone();
+        }
+        self.start_at_enabled = false;
+        self.stop_at_enabled = false;
+    }
+
     pub fn add_queue(&mut self, name: &str) -> u32 {
         let id = self.queues.iter().map(|q| q.id).max().map_or(MAIN_QUEUE_ID, |m| m + 1);
-        self.queues.push(QueueDef { id, name: name.trim().to_string() });
+        self.queues.push(QueueDef { id, name: name.trim().to_string(), schedule: QueueSchedule::default() });
         id
     }
 
@@ -655,6 +727,19 @@ mod tests {
         assert!(!s.should_scan("movie.mp4"));
         s.antivirus_extensions = String::new();
         assert!(s.should_scan("movie.mp4"));
+    }
+
+    #[test]
+    fn schedule_starts_on_time_chosen_days_and_repeat() {
+        let mut s = QueueSchedule { start_enabled: true, start_at: "02:00".into(), ..Default::default() };
+        assert!(s.should_start("02:00", 0, None));
+        assert!(!s.should_start("02:01", 0, Some(500)));
+        s.periodic = true;
+        s.days = 0b10;
+        assert!(!s.should_start("02:00", 0, None));
+        s.repeat_enabled = true;
+        assert!(s.should_start("05:00", 1, Some(120)));
+        assert!(!s.should_start("05:00", 1, Some(119)));
     }
 
     #[test]

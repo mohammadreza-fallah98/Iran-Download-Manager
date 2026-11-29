@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
+mod queue_window;
+use queue_window::QueueWindow;
+
 const SCREENSHOT_FRAME: u32 = 120;
 const SAVE_EVERY: Duration = Duration::from_secs(3);
 const CLIPBOARD_EVERY: Duration = Duration::from_secs(1);
@@ -178,7 +181,13 @@ pub struct App {
     progress_tab_limiter: HashSet<u64>,
     complete: Vec<u64>,
     options: Option<(Settings, OptionsTab)>,
-    scheduler: bool,
+    queue_window: Option<QueueWindow>,
+    queue_started: HashMap<u32, Instant>,
+    /// Running queues that have started at least one file.
+    queues_worked: HashSet<u32>,
+    retry_counts: HashMap<u64, u32>,
+    exit_requested: bool,
+    marquee_from: Option<egui::Pos2>,
     grabber: Option<Grabber>,
     tell_friend: bool,
     about: bool,
@@ -412,6 +421,7 @@ impl App {
         let mut saved: SavedState = data_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         saved.settings.run_on_startup = startup_is_registered();
         saved.settings.decrypt_secrets();
+        saved.settings.migrate_schedule();
         if shot.is_some() && std::env::var("IDM_LANG").is_ok_and(|v| v == "fa") {
             saved.settings.language = Language::Persian;
         }
@@ -434,6 +444,7 @@ impl App {
             })
             .collect();
         let mut clipboard = if shot.is_some() { None } else { arboard::Clipboard::new().ok() };
+        let launch_queues: HashSet<u32> = saved.settings.queues.iter().filter(|q| q.schedule.start_on_launch && shot.is_none()).map(|q| q.id).collect();
         let last_clip = clipboard.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default();
         App {
             downloads,
@@ -474,13 +485,18 @@ impl App {
             progress_tab_limiter: HashSet::new(),
             complete: Vec::new(),
             options: None,
-            scheduler: false,
+            queue_window: None,
+            queue_started: HashMap::new(),
+            queues_worked: HashSet::new(),
+            retry_counts: HashMap::new(),
+            exit_requested: false,
+            marquee_from: None,
             grabber: None,
             tell_friend: false,
             about: false,
             confirm_delete: None,
             delete_remember: false,
-            queues_running: HashSet::new(),
+            queues_running: launch_queues,
             queue_edit: None,
             clipboard,
             last_clip,
@@ -646,7 +662,9 @@ impl App {
     /// Starts every queue (scheduler, menus).
     fn start_queue(&mut self) {
         let ids: Vec<u32> = self.settings.queues.iter().map(|q| q.id).collect();
-        self.queues_running.extend(ids);
+        for id in ids {
+            self.start_queue_id(id);
+        }
     }
 
     fn stop_queue(&mut self) {
@@ -660,6 +678,14 @@ impl App {
 
     fn start_queue_id(&mut self, id: u32) {
         self.queues_running.insert(id);
+        self.queue_started.insert(id, Instant::now());
+        self.queues_worked.remove(&id);
+        for h in &self.downloads {
+            let d = h.d.lock().unwrap();
+            if d.queue_id == id {
+                self.retry_counts.remove(&d.id);
+            }
+        }
     }
 
     fn stop_queue_id(&mut self, id: u32) {
@@ -783,27 +809,15 @@ impl App {
         let minute = chrono::Local::now().format("%H:%M").to_string();
         if minute != self.last_minute {
             if !self.last_minute.is_empty() {
-                if self.settings.start_at_enabled && minute == self.settings.start_at.trim() {
-                    sound::play(&self.settings.sounds.scheduler_start);
-                    self.start_queue();
-                }
-                if self.settings.stop_at_enabled && minute == self.settings.stop_at.trim() {
-                    sound::play(&self.settings.sounds.scheduler_stop);
-                    self.stop_queue();
-                }
+                self.run_schedules(&minute);
             }
             self.last_minute = minute;
         }
 
-        for qid in self.queues_running.clone() {
-            let running = self.downloads.iter().filter(|h| { let d = h.d.lock().unwrap(); d.in_queue && d.queue_id == qid && d.is_running() }).count() as u32;
-            let waiting: Vec<Handle> = self.downloads.iter().filter(|h| { let d = h.d.lock().unwrap(); d.in_queue && d.queue_id == qid && d.status == Status::Stopped }).cloned().collect();
-            if running == 0 && waiting.is_empty() {
-                self.queues_running.remove(&qid);
-            }
-            for h in waiting.into_iter().take(self.settings.max_at_once.saturating_sub(running) as usize) {
-                engine::start(&h);
-            }
+        self.run_queues();
+        if std::mem::take(&mut self.exit_requested) {
+            self.really_exit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         if self.settings.watch_clipboard && now.duration_since(self.last_clip_check) >= CLIPBOARD_EVERY && self.file_info.is_none() && self.add_url.is_none() {
@@ -991,7 +1005,7 @@ impl App {
                     ui.close_menu();
                 }
                 if ui.button(tr("Scheduler...")).clicked() {
-                    self.scheduler = true;
+                    self.open_queue_window(MAIN_QUEUE_ID);
                     ui.close_menu();
                 }
                 ui.separator();
@@ -1064,7 +1078,7 @@ impl App {
                 self.options = Some((self.settings.clone(), OptionsTab::General));
             }
             if widgets::tool_button(ui, Icon::Scheduler, &tr("Scheduler"), true, theme).clicked() {
-                self.scheduler = true;
+                self.open_queue_window(MAIN_QUEUE_ID);
             }
             let cur_queue = self.current_queue();
             let cur_running = self.queues_running.contains(&cur_queue);
@@ -1225,11 +1239,11 @@ impl App {
             ui.separator();
             if item(ui, "Edit queue", queue.is_some()) {
                 if let Some(id) = queue {
-                    self.queue_edit = Some((Some(id), self.settings.queue_name(id)));
+                    self.open_queue_window(id);
                 }
             }
             if item(ui, "Schedule", true) {
-                self.scheduler = true;
+                self.open_queue_window(queue.unwrap_or(MAIN_QUEUE_ID));
             }
             ui.separator();
             if item(ui, "Clear", !ids.is_empty()) {
@@ -1258,6 +1272,7 @@ impl App {
         let painter = ui.painter().clone();
         let sep_color = pal.border;
         ui.style_mut().interaction.selectable_labels = false;
+        let area = ui.available_rect_before_wrap();
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
@@ -1286,9 +1301,10 @@ impl App {
                 body.rows(21.0, rows.len(), |mut row| {
                     let d = &rows[row.index()];
                     row.set_selected(self.selected.contains(&d.id));
+                    let mut name_end = 0.0_f32;
                     let (name_rect, _) = row.col(|ui| {
                         widgets::file_icon(ui, d.category);
-                        ui.label(&d.file_name);
+                        name_end = ui.label(&d.file_name).rect.right();
                     });
                     row.col(|ui| {
                         ui.label(d.size.map(widgets::fmt_size).unwrap_or_default());
@@ -1323,7 +1339,7 @@ impl App {
                     row_rects.push((d.id, resp.rect));
                     if resp.drag_started() {
                         drag_start = Some(d.id);
-                        drag_on_name = resp.ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| name_rect.x_range().contains(p.x));
+                        drag_on_name = resp.ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| p.x >= name_rect.left() && p.x <= name_end.min(name_rect.right()));
                     }
                     if resp.clicked() {
                         clicked = Some((d.id, resp.ctx.input(|i| i.modifiers.command)));
@@ -1431,13 +1447,30 @@ impl App {
                 });
             }
         }
-        if let Some(anchor) = self.drag_anchor {
-            let (down, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
-            if !down {
-                self.drag_anchor = None;
-            } else if let (Some(pos), Some(a)) = (pos, index_of(anchor)) {
-                if !row_rects.is_empty() {
-                    let cur = row_rects.iter().position(|(_, r)| pos.y >= r.top() && pos.y <= r.bottom()).unwrap_or(if pos.y < row_rects[0].1.top() { 0 } else { row_rects.len() - 1 });
+        // Rubber band: a drag that starts on a row (not moving it) or on the empty area below the rows
+        let (down, pos, origin, dragging) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.pointer.press_origin(), i.pointer.is_decidedly_dragging()));
+        if !down {
+            self.drag_anchor = None;
+            self.marquee_from = None;
+        } else if self.marquee_from.is_none() && self.row_drag.is_empty() && dragging {
+            let top = size_rect.map_or(area.top(), |r| r.bottom());
+            let body = egui::Rect::from_min_max(egui::pos2(area.left(), top), area.max);
+            // The scroll bar and windows above the list must not start a selection
+            let scroll_bar = ui.spacing().scroll.bar_width + 4.0;
+            self.marquee_from = origin.filter(|p| body.contains(*p) && p.x < body.right() - scroll_bar && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()));
+            if self.marquee_from.is_some() && self.drag_anchor.is_none() && !ui.input(|i| i.modifiers.command) {
+                self.selected.clear();
+            }
+        }
+        if let (Some(from), Some(pos)) = (self.marquee_from, pos) {
+            let band = egui::Rect::from_two_pos(from, pos).intersect(area);
+            let color = widgets::palette(self.settings.theme).list_sel_border;
+            ui.painter().rect(band, 0.0, color.gamma_multiply(0.25), egui::Stroke::new(1.0_f32, color), egui::StrokeKind::Inside);
+            let touched = |r: &egui::Rect| r.top() <= band.bottom() && r.bottom() >= band.top();
+            let anchor = self.drag_anchor.and_then(index_of);
+            if let Some(a) = anchor {
+                // Index range from the first row, so rows scrolled out of view stay selected
+                if let Some(cur) = row_rects.iter().position(|(_, r)| pos.y >= r.top() && pos.y <= r.bottom()).or_else(|| row_rects.len().checked_sub(1).map(|last| if pos.y < row_rects[0].1.top() { 0 } else { last })) {
                     let b = index_of(row_rects[cur].0).unwrap_or(a);
                     if !ui.input(|i| i.modifiers.command) {
                         self.selected.clear();
@@ -1446,6 +1479,11 @@ impl App {
                         self.selected.insert(d.id);
                     }
                 }
+            } else {
+                if !ui.input(|i| i.modifiers.command) {
+                    self.selected.clear();
+                }
+                self.selected.extend(row_rects.iter().filter(|(_, r)| touched(r)).map(|(id, _)| *id));
             }
         }
         if let Some(id) = double {
@@ -1878,7 +1916,7 @@ impl App {
         self.progress_windows(ctx);
         self.complete_dialogs(ctx);
         self.options_dialog(ctx);
-        self.scheduler_dialog(ctx);
+        self.queue_window_dialog(ctx);
         self.grabber_dialog(ctx);
         self.small_dialogs(ctx);
     }
@@ -2573,53 +2611,6 @@ impl App {
             }
             Some(false) => self.options = None,
             None => {}
-        }
-    }
-
-    fn scheduler_dialog(&mut self, ctx: &egui::Context) {
-        if !self.scheduler {
-            return;
-        }
-        let mut open = true;
-        let mut start = false;
-        let mut stop = false;
-        let s = &mut self.settings;
-        egui::Window::new(tr("Scheduler")).open(&mut open).collapsible(false).resizable(false).constrain(true).show(ctx, |ui| {
-            ui.label(RichText::new(tr("Main download queue")).strong());
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut s.start_at_enabled, tr("Start download at"));
-                ui.add(egui::TextEdit::singleline(&mut s.start_at).desired_width(60.0));
-                if !valid_time(&s.start_at) {
-                    ui.colored_label(Color32::RED, tr("use HH:MM"));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut s.stop_at_enabled, tr("Stop download at"));
-                ui.add(egui::TextEdit::singleline(&mut s.stop_at).desired_width(60.0));
-                if !valid_time(&s.stop_at) {
-                    ui.colored_label(Color32::RED, tr("use HH:MM"));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(tr("Files downloaded at the same time"));
-                ui.add(egui::DragValue::new(&mut s.max_at_once).range(1..=20));
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                start = ui.button(tr("Start now")).clicked();
-                stop = ui.button(tr("Stop")).clicked();
-            });
-        });
-        if start {
-            self.start_queue();
-        }
-        if stop {
-            self.stop_queue();
-        }
-        if !open {
-            self.scheduler = false;
-            self.save_state();
         }
     }
 
