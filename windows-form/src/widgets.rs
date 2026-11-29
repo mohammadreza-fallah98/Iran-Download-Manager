@@ -322,7 +322,7 @@ pub fn folder_icon(p: &egui::Painter, at: Pos2, color: Color32) {
 }
 
 /// One row of the category tree.
-pub fn tree_item(ui: &mut Ui, depth: usize, expandable: Option<bool>, color: Color32, label: &str, selected: bool, theme: Theme) -> (bool, bool) {
+pub fn tree_item(ui: &mut Ui, depth: usize, expandable: Option<bool>, color: Color32, label: &str, selected: bool, theme: Theme) -> (bool, bool, egui::Response) {
     let p = palette(theme);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
     let painter = ui.painter();
@@ -341,7 +341,7 @@ pub fn tree_item(ui: &mut Ui, depth: usize, expandable: Option<bool>, color: Col
     folder_icon(painter, pos2(x, cy), color);
     painter.text(pos2(x + 22.0, cy), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.0), p.text);
     let arrow = resp.clicked() && resp.interact_pointer_pos().is_some_and(|pt| pt.x < x - 2.0);
-    (resp.clicked() && !arrow, arrow)
+    (resp.clicked() && !arrow, arrow, resp)
 }
 
 /// Progress / segment bar showing downloaded byte ranges.

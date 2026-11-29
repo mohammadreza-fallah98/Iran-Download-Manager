@@ -249,6 +249,11 @@ pub struct Settings {
     pub category_dirs: HashMap<String, PathBuf>,
     #[serde(default = "default_true")]
     pub show_start_dialog: bool,
+    #[serde(default = "default_true")]
+    pub confirm_before_delete: bool,
+    /// The remembered answer to "also delete finished files", used when nothing is asked.
+    #[serde(default)]
+    pub delete_files_without_asking: bool,
     #[serde(default)]
     pub add_to_queue_only: bool,
     #[serde(default = "default_true")]
@@ -501,6 +506,8 @@ impl Default for Settings {
             run_on_startup: false,
             category_dirs: HashMap::new(),
             show_start_dialog: true,
+            confirm_before_delete: true,
+            delete_files_without_asking: false,
             add_to_queue_only: false,
             show_complete_dialog: true,
             auto_extensions: default_auto_extensions(),

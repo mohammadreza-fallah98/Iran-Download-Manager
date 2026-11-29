@@ -140,6 +140,8 @@ struct RenameDlg {
 
 pub struct App {
     drag_anchor: Option<u64>,
+    /// Rows being dragged towards a queue in the sidebar.
+    row_drag: Vec<u64>,
     last_clicked: Option<u64>,
     size_col_x: Option<(f32, f32)>,
     queue_pick: Option<(Vec<u64>, u32)>,
@@ -181,6 +183,8 @@ pub struct App {
     tell_friend: bool,
     about: bool,
     confirm_delete: Option<(Vec<u64>, bool)>,
+    /// "Do not ask again" box of the delete dialog.
+    delete_remember: bool,
     queues_running: HashSet<u32>,
     queue_edit: Option<(Option<u32>, String)>,
     clipboard: Option<arboard::Clipboard>,
@@ -446,6 +450,7 @@ impl App {
             add_url: None,
             notice: None,
             drag_anchor: None,
+            row_drag: Vec::new(),
             last_clicked: None,
             size_col_x: None,
             queue_pick: None,
@@ -474,6 +479,7 @@ impl App {
             tell_friend: false,
             about: false,
             confirm_delete: None,
+            delete_remember: false,
             queues_running: HashSet::new(),
             queue_edit: None,
             clipboard,
@@ -1108,7 +1114,7 @@ impl App {
                 _ => count(&|s, _| s == Status::Complete),
             };
             let label = if n > 0 { format!("{} ({n})", tr(name)) } else { tr(name) };
-            let (clicked, arrow) = widgets::tree_item(ui, 0, Some(open), folder, &label, self.view == make(None), theme);
+            let (clicked, arrow, _) = widgets::tree_item(ui, 0, Some(open), folder, &label, self.view == make(None), theme);
             if clicked {
                 self.view = make(None);
             }
@@ -1130,18 +1136,22 @@ impl App {
         if widgets::tree_item(ui, 0, None, folder, &tr("Grabber projects"), false, theme).0 {
             self.show_grabber();
         }
-        let (_, arrow) = widgets::tree_item(ui, 0, Some(self.open_queues), folder, &tr("Queues"), false, theme);
+        let (_, arrow, resp) = widgets::tree_item(ui, 0, Some(self.open_queues), folder, &tr("Queues"), false, theme);
         if arrow {
             self.open_queues = !self.open_queues;
         }
+        self.queue_context_menu(&resp, None);
         if self.open_queues {
             let queues = self.settings.queues.clone();
             for q in &queues {
                 let n = self.downloads.iter().filter(|h| { let d = h.d.lock().unwrap(); d.in_queue && d.queue_id == q.id }).count();
                 let label = if n > 0 { format!("{} ({n})", tr(&q.name)) } else { tr(&q.name) };
-                if widgets::tree_item(ui, 1, None, Color32::from_rgb(80, 150, 220), &label, self.view == View::Queue(q.id), theme).0 {
+                let (clicked, _, resp) = widgets::tree_item(ui, 1, None, Color32::from_rgb(80, 150, 220), &label, self.view == View::Queue(q.id), theme);
+                if clicked || resp.secondary_clicked() {
                     self.view = View::Queue(q.id);
                 }
+                self.queue_context_menu(&resp, Some(q.id));
+                self.queue_drop_target(ui, resp.rect, q.id);
             }
             ui.horizontal(|ui| {
                 ui.add_space(14.0);
@@ -1164,11 +1174,80 @@ impl App {
         }
     }
 
+    /// Highlights a queue under dragged rows and moves them there when the mouse is released.
+    fn queue_drop_target(&mut self, ui: &egui::Ui, rect: egui::Rect, queue_id: u32) {
+        // Normal hover is off while another widget is dragged, so the pointer position is tested directly
+        if self.row_drag.is_empty() || !ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| rect.contains(p) && ui.clip_rect().contains(p)) {
+            return;
+        }
+        let color = widgets::palette(self.settings.theme).list_sel_border;
+        ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(2.0_f32, color), egui::StrokeKind::Inside);
+        if ui.input(|i| i.pointer.primary_released()) {
+            for id in std::mem::take(&mut self.row_drag) {
+                if let Some(h) = self.find(id) {
+                    let mut d = h.d.lock().unwrap();
+                    // Finished files cannot be queued, same as in the row menu
+                    if d.status != Status::Complete {
+                        d.in_queue = true;
+                        d.queue_id = queue_id;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Right-click menu of the queues tree; `None` is the "Queues" node, which stands for all queues.
+    fn queue_context_menu(&mut self, resp: &egui::Response, queue: Option<u32>) {
+        resp.context_menu(|ui| {
+            let matches = |d: &Download| d.in_queue && queue.is_none_or(|id| d.queue_id == id);
+            let running = queue.map_or(!self.queues_running.is_empty(), |id| self.queues_running.contains(&id))
+                || self.downloads.iter().any(|h| { let d = h.d.lock().unwrap(); matches(&d) && d.is_running() });
+            let ids = queue.map(|id| self.queue_download_ids(id)).unwrap_or_default();
+            let item = |ui: &mut egui::Ui, label: &str, enabled: bool| {
+                let clicked = ui.add_enabled(enabled, egui::Button::new(tr(label))).clicked();
+                if clicked {
+                    ui.close_menu();
+                }
+                clicked
+            };
+            if item(ui, "Start now", true) {
+                match queue {
+                    Some(id) => self.start_queue_id(id),
+                    None => self.start_queue(),
+                }
+            }
+            if item(ui, "Stop", running) {
+                match queue {
+                    Some(id) => self.stop_queue_id(id),
+                    None => self.stop_queue(),
+                }
+            }
+            ui.separator();
+            if item(ui, "Edit queue", queue.is_some()) {
+                if let Some(id) = queue {
+                    self.queue_edit = Some((Some(id), self.settings.queue_name(id)));
+                }
+            }
+            if item(ui, "Schedule", true) {
+                self.scheduler = true;
+            }
+            ui.separator();
+            if item(ui, "Clear", !ids.is_empty()) {
+                self.confirm_delete = Some((ids, false));
+            }
+            ui.separator();
+            if item(ui, "Create new queue", true) {
+                self.queue_edit = Some((None, String::new()));
+            }
+        });
+    }
+
     fn list(&mut self, ui: &mut egui::Ui) {
         let rows: Vec<Download> = self.downloads.iter().map(|h| h.d.lock().unwrap().clone()).filter(|d| self.matches_view(d)).collect();
         let mut clicked: Option<(u64, bool)> = None;
         let mut clicked_shift = false;
         let mut drag_start: Option<u64> = None;
+        let mut drag_on_name = false;
         let mut row_rects: Vec<(u64, egui::Rect)> = Vec::new();
         let mut size_rect: Option<egui::Rect> = None;
         let mut double: Option<u64> = None;
@@ -1207,7 +1286,7 @@ impl App {
                 body.rows(21.0, rows.len(), |mut row| {
                     let d = &rows[row.index()];
                     row.set_selected(self.selected.contains(&d.id));
-                    row.col(|ui| {
+                    let (name_rect, _) = row.col(|ui| {
                         widgets::file_icon(ui, d.category);
                         ui.label(&d.file_name);
                     });
@@ -1244,6 +1323,7 @@ impl App {
                     row_rects.push((d.id, resp.rect));
                     if resp.drag_started() {
                         drag_start = Some(d.id);
+                        drag_on_name = resp.ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| name_rect.x_range().contains(p.x));
                     }
                     if resp.clicked() {
                         clicked = Some((d.id, resp.ctx.input(|i| i.modifiers.command)));
@@ -1327,8 +1407,29 @@ impl App {
         // Drag over the rows with the mouse: everything between the first row and the one under the pointer
         // A press with Shift must keep the earlier anchor, otherwise the range collapses to one row
         if let Some(id) = drag_start.filter(|_| !ui.input(|i| i.modifiers.shift)) {
-            self.drag_anchor = Some(id);
+            // Dragging a selected row or a file name moves rows; dragging elsewhere selects a range
+            if self.selected.contains(&id) || drag_on_name {
+                if !self.selected.contains(&id) {
+                    self.selected.clear();
+                    self.selected.insert(id);
+                }
+                self.row_drag = rows.iter().map(|d| d.id).filter(|i| self.selected.contains(i)).collect();
+            } else {
+                self.drag_anchor = Some(id);
+            }
             self.last_clicked = Some(id);
+        }
+        // The sidebar is drawn before this list, so a drop on a queue has already been handled
+        if !self.row_drag.is_empty() {
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.row_drag.clear();
+            } else if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                let count = self.row_drag.len();
+                egui::Area::new(egui::Id::new("row_drag_hint")).order(egui::Order::Tooltip).fixed_pos(pos + egui::vec2(14.0, 10.0)).interactable(false).show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.add(egui::Label::new(format!("{count} ⬇")).extend()));
+                });
+            }
         }
         if let Some(anchor) = self.drag_anchor {
             let (down, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
@@ -1903,6 +2004,10 @@ impl App {
                     action = Some(false);
                 }
                 cancel = ui.button(tr("Cancel")).clicked();
+                // "Start Download" is the default button
+                if ok && !cancel && action.is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    action = Some(true);
+                }
             });
         };
         // Own OS window: movable and independent of the main window
@@ -2146,7 +2251,7 @@ impl App {
         let Some((s, tab)) = &mut self.options else { return };
         let mut result = None;
         let mut window_open = true;
-        egui::Window::new(tr("Options")).open(&mut window_open).collapsible(false).resizable(true).constrain(true).default_width(900.0).min_width(900.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        egui::Window::new(tr("Options")).open(&mut window_open).collapsible(false).resizable(false).constrain(true).default_width(900.0).min_width(900.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(tab, OptionsTab::General, tr("General"));
                 ui.selectable_value(tab, OptionsTab::Connection, tr("Connection"));
@@ -2165,11 +2270,12 @@ impl App {
                     ui.label(RichText::new(tr("Copied links to known file types open the Download File Info dialog.")).small().weak());
                     ui.add_space(6.0);
                     ui.checkbox(&mut s.run_on_startup, tr("Run Iran Download Manager when Windows starts"));
+                    ui.checkbox(&mut s.confirm_before_delete, tr("Ask before deleting downloads"));
                     ui.horizontal(|ui| {
                         ui.label(tr("Language"));
-                        egui::ComboBox::from_id_salt("language").selected_text(s.language.label()).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt("language").selected_text(i18n::to_visual(s.language.label())).show_ui(ui, |ui| {
                             for l in [Language::English, Language::Persian] {
-                                ui.selectable_value(&mut s.language, l, l.label());
+                                ui.selectable_value(&mut s.language, l, i18n::to_visual(l.label()));
                             }
                         });
                     });
@@ -2629,11 +2735,17 @@ impl App {
     }
 
     fn small_dialogs(&mut self, ctx: &egui::Context) {
+        if !self.settings.confirm_before_delete {
+            if let Some((ids, _)) = self.confirm_delete.take() {
+                self.delete(&ids, self.settings.delete_files_without_asking);
+            }
+        }
         if let Some((ids, with_files)) = &mut self.confirm_delete {
             let mut answer = None;
             egui::Window::new(tr("Confirm")).collapsible(false).resizable(false).constrain(true).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label(format!("Are you sure you want to delete {} download(s) from the list?", ids.len()));
-                ui.checkbox(with_files, "Also delete finished files from disk");
+                ui.label(format!("{} ({})", tr("Delete the selected downloads from the list?"), ids.len()));
+                ui.checkbox(with_files, tr("Also delete finished files from disk"));
+                ui.checkbox(&mut self.delete_remember, tr("Remember my choice and do not ask again"));
                 ui.horizontal(|ui| {
                     if ui.button(tr("  Yes  ")).clicked() {
                         answer = Some(true);
@@ -2643,12 +2755,23 @@ impl App {
                     }
                 });
             });
+            // Enter presses the default button, unless another button was just clicked
+            if answer.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                answer = Some(true);
+            }
             match answer {
                 Some(true) => {
                     let (ids, with_files) = self.confirm_delete.take().unwrap();
+                    if std::mem::take(&mut self.delete_remember) {
+                        self.settings.confirm_before_delete = false;
+                        self.settings.delete_files_without_asking = with_files;
+                    }
                     self.delete(&ids, with_files);
                 }
-                Some(false) => self.confirm_delete = None,
+                Some(false) => {
+                    self.confirm_delete = None;
+                    self.delete_remember = false;
+                }
                 None => {}
             }
         }
