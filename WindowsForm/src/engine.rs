@@ -8,7 +8,7 @@ use crate::net::{describe_error, probe};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ const BUFFER_BYTES: usize = 64 * 1024;
 const RETRY_WAIT: Duration = Duration::from_secs(2);
 
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+pub static IGNORE_DATE_CHANGE_ON_RESUME: AtomicBool = AtomicBool::new(false);
 
 fn new_owner() -> u64 {
     NEXT_OWNER.fetch_add(1, Ordering::Relaxed)
@@ -37,7 +38,14 @@ pub fn start(h: &Handle) {
     }
     h.stop.store(false, Ordering::SeqCst);
     let h = h.clone();
-    let url = h.d.lock().unwrap().url.clone();
+    let url = {
+        let d = h.d.lock().unwrap();
+        let mut extra = crate::net::get_extra(&d.url);
+        if extra.referer.is_empty() { extra.referer = d.referer.clone(); }
+        if extra.user_agent.is_empty() { extra.user_agent = d.user_agent.clone(); }
+        crate::net::set_extra(&d.url, extra);
+        d.url.clone()
+    };
     let (hls, dash, ftp) = (crate::hls::is_hls_url(&url), crate::dash::is_dash_url(&url), crate::ftp::is_ftp_url(&url));
     thread::spawn(move || {
         if ftp {
@@ -94,6 +102,15 @@ fn prepare(h: &Handle) -> Result<(), String> {
         d.server_date = info.last_modified.clone();
         d.resumable = info.resumable && info.size.is_some();
         d.parts = plan_parts(d.size, d.resumable, d.connections);
+    } else {
+        let previous = {
+            let d = h.d.lock().unwrap();
+            (d.downloaded() > 0 && d.resumable).then(|| (d.size, d.server_date.clone()))
+        };
+        if let Some((size, date)) = previous {
+            let info = probe(&url)?;
+            validate_resume(size, date.as_deref(), &info, IGNORE_DATE_CHANGE_ON_RESUME.load(Ordering::Relaxed))?;
+        }
     }
     let mut d = h.d.lock().unwrap();
     fs::create_dir_all(&d.save_dir).map_err(|e| format!("Cannot create folder: {e}"))?;
@@ -110,6 +127,16 @@ fn prepare(h: &Handle) -> Result<(), String> {
         if let Some(size) = d.size {
             file.set_len(size).map_err(|e| format!("Not enough disk space: {e}"))?;
         }
+    }
+    Ok(())
+}
+
+fn validate_resume(size: Option<u64>, date: Option<&str>, info: &crate::net::ProbeInfo, ignore_date: bool) -> Result<(), String> {
+    if !info.resumable || (size.is_some() && info.size != size) {
+        return Err("The remote file size or resume capability changed. Download again from the beginning.".into());
+    }
+    if !ignore_date && date.is_some() && info.last_modified.is_some() && date != info.last_modified.as_deref() {
+        return Err("The remote file date changed. Download again from the beginning.".into());
     }
     Ok(())
 }
@@ -384,8 +411,21 @@ fn unique_path(path: PathBuf) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn resume_checks_size_capability_and_optional_date() {
+        let mut info = crate::net::ProbeInfo {
+            size: Some(100), resumable: true, file_name: "file".into(), last_modified: Some("new".into()),
+        };
+        assert!(validate_resume(Some(100), Some("old"), &info, false).is_err());
+        assert!(validate_resume(Some(100), Some("old"), &info, true).is_ok());
+        assert!(validate_resume(Some(101), Some("old"), &info, true).is_err());
+        info.resumable = false;
+        assert!(validate_resume(Some(100), None, &info, true).is_err());
+    }
+
     fn download_with(parts: Vec<Part>) -> Download {
         Download {
+            priority: DownloadPriority::Normal,
             id: 1,
             url: String::new(),
             file_name: "f.bin".into(),
@@ -507,6 +547,7 @@ pub mod tests_support {
 
     pub fn blank(url: &str, dir: &std::path::Path) -> Download {
         Download {
+            priority: DownloadPriority::Normal,
             id: 1,
             url: url.into(),
             file_name: crate::net::file_name_from_url(url),

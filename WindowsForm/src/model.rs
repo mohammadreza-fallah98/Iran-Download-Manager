@@ -113,6 +113,8 @@ pub struct HlsState {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Download {
     pub id: u64,
+    #[serde(default)]
+    pub priority: DownloadPriority,
     pub url: String,
     pub file_name: String,
     pub save_dir: PathBuf,
@@ -148,6 +150,14 @@ pub struct Download {
     pub speed: f64,
     #[serde(skip)]
     pub active_connections: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
+pub enum DownloadPriority {
+    Low,
+    #[default]
+    Normal,
+    High,
 }
 
 impl Download {
@@ -273,7 +283,15 @@ pub struct Settings {
     #[serde(default)]
     pub global_speed_limit_kbps: u32,
     #[serde(default)]
+    pub slow_mode: bool,
+    #[serde(default = "default_slow_mode_limit")]
+    pub slow_mode_limit_kbps: u32,
+    #[serde(default)]
     pub duplicate_action: DuplicateAction,
+    #[serde(default)]
+    pub double_click_action: DoubleClickAction,
+    #[serde(default)]
+    pub ignore_date_change_on_resume: bool,
     /// Empty means the built-in User-Agent.
     #[serde(default)]
     pub user_agent: String,
@@ -319,6 +337,16 @@ pub enum DuplicateAction {
     Ask,
     AutoRename,
     Skip,
+}
+
+fn default_slow_mode_limit() -> u32 { 128 }
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum DoubleClickAction {
+    #[default]
+    OpenFile,
+    OpenFolder,
+    ShowProgress,
 }
 
 /// Key that, held while clicking a link, keeps the browser from handing the download over.
@@ -529,7 +557,11 @@ impl Default for Settings {
             quota: Quota::default(),
             queues: default_queues(),
             global_speed_limit_kbps: 0,
+            slow_mode: false,
+            slow_mode_limit_kbps: default_slow_mode_limit(),
             duplicate_action: DuplicateAction::Ask,
+            double_click_action: DoubleClickAction::OpenFile,
+            ignore_date_change_on_resume: false,
             user_agent: String::new(),
             antivirus_cmd: String::new(),
             temp_dir: String::new(),
@@ -548,6 +580,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn effective_speed_limit(&self) -> u32 {
+        if !self.slow_mode {
+            return self.global_speed_limit_kbps;
+        }
+        let slow = self.slow_mode_limit_kbps.max(1);
+        if self.global_speed_limit_kbps == 0 { slow } else { slow.min(self.global_speed_limit_kbps) }
+    }
+
     /// True when a finished file should be handed to the scanner program.
     pub fn should_scan(&self, file_name: &str) -> bool {
         if !self.antivirus_enabled || self.antivirus_cmd.trim().is_empty() {
@@ -646,8 +686,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slow_mode_respects_the_global_limit() {
+        let mut settings = Settings::default();
+        settings.global_speed_limit_kbps = 64;
+        assert_eq!(settings.effective_speed_limit(), 64);
+        settings.slow_mode = true;
+        assert_eq!(settings.effective_speed_limit(), 64);
+        settings.global_speed_limit_kbps = 0;
+        assert_eq!(settings.effective_speed_limit(), 128);
+    }
+
+    #[test]
     fn temp_path_uses_temp_dir_with_id_prefix_when_set() {
-        let mut d = Download { id: 7, url: String::new(), file_name: "a.zip".into(), save_dir: PathBuf::from("D:/dl"), category: Category::General, size: None, resumable: false, parts: vec![], status: Status::Stopped, last_try: String::new(), description: String::new(), connections: 1, speed_limit_kbps: None, in_queue: false, queue_id: 0, referer: String::new(), user_agent: String::new(), hls: None, temp_dir: None, server_date: None, message: String::new(), last_speed: 0.0, speed: 0.0, active_connections: 0 };
+        let mut d = Download { priority: DownloadPriority::Normal, id: 7, url: String::new(), file_name: "a.zip".into(), save_dir: PathBuf::from("D:/dl"), category: Category::General, size: None, resumable: false, parts: vec![], status: Status::Stopped, last_try: String::new(), description: String::new(), connections: 1, speed_limit_kbps: None, in_queue: false, queue_id: 0, referer: String::new(), user_agent: String::new(), hls: None, temp_dir: None, server_date: None, message: String::new(), last_speed: 0.0, speed: 0.0, active_connections: 0 };
         assert_eq!(d.temp_path(), PathBuf::from("D:/dl").join("a.zip.part"));
         d.temp_dir = Some(PathBuf::from("T:/tmp"));
         assert_eq!(d.temp_path(), PathBuf::from("T:/tmp").join("7-a.zip.part"));

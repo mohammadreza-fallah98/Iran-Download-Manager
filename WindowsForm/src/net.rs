@@ -348,59 +348,97 @@ pub fn looks_like_url(text: &str) -> bool {
     (t.starts_with("http://") || t.starts_with("https://") || t.starts_with("ftp://")) && !t.contains(char::is_whitespace) && t.len() > 10
 }
 
-/// Downloads one page and lists every linked file (href/src), resolved to full addresses.
+/// Downloads one page and resolves its link and media attributes.
 pub fn grab_links(page_url: &str) -> Result<Vec<String>, String> {
+    grab_selected_links(page_url, "[href], [src]")
+}
+
+pub fn grab_page_links(page_url: &str) -> Result<Vec<String>, String> {
+    grab_selected_links(page_url, "a[href], area[href]")
+}
+
+fn grab_selected_links(page_url: &str, selector: &str) -> Result<Vec<String>, String> {
     let resp = get(page_url).call().map_err(describe_error)?;
     let base = resp.get_url().to_string();
-    let mut body = String::new();
-    resp.into_reader().take(MAX_PAGE_BYTES).read_to_string(&mut body).map_err(|e| e.to_string())?;
-    let mut links: Vec<String> = Vec::new();
-    for attr in ["href=", "src="] {
-        let lower = body.to_ascii_lowercase();
-        let mut from = 0;
-        while let Some(i) = lower[from..].find(attr) {
-            let start = from + i + attr.len();
-            from = start;
-            let rest = &body[start..];
-            let value = match rest.chars().next() {
-                Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
-                _ => rest.split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or(""),
-            };
-            if value.is_empty() || value.starts_with('#') || value.starts_with("javascript:") || value.starts_with("mailto:") {
-                continue;
-            }
-            let full = join_url(&base, &value.replace("&amp;", "&"));
-            if !links.contains(&full) {
-                links.push(full);
+    let mut body = Vec::new();
+    resp.into_reader().take(MAX_PAGE_BYTES + 1).read_to_end(&mut body).map_err(|e| e.to_string())?;
+    if body.len() as u64 > MAX_PAGE_BYTES {
+        return Err("The page exceeds the 8 MB size limit.".into());
+    }
+    Ok(extract_links(&base, &String::from_utf8_lossy(&body), selector))
+}
+
+fn extract_links(page_url: &str, body: &str, selector: &str) -> Vec<String> {
+    let document = scraper::Html::parse_document(body);
+    let base_selector = scraper::Selector::parse("base[href]").unwrap();
+    let base = document.select(&base_selector).next()
+        .and_then(|el| el.value().attr("href"))
+        .map(|href| join_url(page_url, href))
+        .unwrap_or_else(|| page_url.to_string());
+    let selector = scraper::Selector::parse(selector).unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut links = Vec::new();
+    for element in document.select(&selector) {
+        if element.value().name() == "base" { continue; }
+        for attr in ["href", "src"] {
+            let Some(value) = element.value().attr(attr).map(str::trim) else { continue };
+            if value.is_empty() || value.starts_with('#') { continue; }
+            let full = join_url(&base, value);
+            if let Ok(url) = url::Url::parse(&full) {
+                if matches!(url.scheme(), "http" | "https" | "ftp") {
+                    let mut url = url;
+                    url.set_fragment(None);
+                    let full = url.to_string();
+                    if seen.insert(full.clone()) { links.push(full); }
+                }
             }
         }
     }
-    Ok(links)
+    links
 }
 
 pub fn join_url(base: &str, rel: &str) -> String {
-    if rel.starts_with("http://") || rel.starts_with("https://") {
-        return rel.to_string();
-    }
-    let (scheme, rest) = base.split_once("://").unwrap_or(("https", base));
-    if let Some(r) = rel.strip_prefix("//") {
-        return format!("{scheme}://{r}");
-    }
-    let host = rest.split('/').next().unwrap_or(rest);
-    if rel.starts_with('/') {
-        return format!("{scheme}://{host}{rel}");
-    }
-    let path = rest.split(['?', '#']).next().unwrap_or(rest);
-    let dir = match path.rfind('/') {
-        Some(i) if i >= host.len() => path[..=i].to_string(),
-        _ => format!("{host}/"),
-    };
-    format!("{scheme}://{dir}{rel}")
+    url::Url::parse(base).and_then(|url| url.join(rel.trim()))
+        .map(|url| url.to_string()).unwrap_or_else(|_| rel.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grabber_resolves_html_attributes_and_deduplicates() {
+        let html = r#"<base href="/files/"><a HREF = "../a.zip?x=1&amp;y=2#one">A</a>
+            <a href='/a.zip?x=1&amp;y=2#two'>duplicate</a><video src="clip.mp4"></video>
+            <a href="javascript:alert(1)">bad</a><img src="//cdn.example/p.png">"#;
+        assert_eq!(extract_links("https://example.com/dir/page", html, "[href], [src]"), vec![
+            "https://example.com/a.zip?x=1&y=2", "https://example.com/files/clip.mp4", "https://cdn.example/p.png",
+        ]);
+    }
+
+    #[test]
+    fn link_finder_only_returns_anchors_and_areas() {
+        let html = r#"<a href="/page">Page</a><img src="/image.jpg"><link href="/style.css"><area href="/other">"#;
+        assert_eq!(extract_links("https://example.com/", html, "a[href], area[href]"),
+            ["https://example.com/page", "https://example.com/other"]);
+    }
+
+    #[test]
+    fn grabber_fetches_page_from_local_server() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request);
+            let body = "<a href='../file.zip'>file</a>";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let links = grab_links(&format!("http://{address}/dir/page")).unwrap();
+        server.join().unwrap();
+        assert_eq!(links, vec![format!("http://{address}/file.zip")]);
+    }
 
     #[test]
     fn extras_are_stored_per_trimmed_url() {

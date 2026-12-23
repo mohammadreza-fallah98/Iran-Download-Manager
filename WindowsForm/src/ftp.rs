@@ -315,6 +315,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("idm-ftp-{}", std::process::id()));
         let h = new_handle(Download {
+            priority: DownloadPriority::Normal,
             id: 1, url: url.clone(), file_name: "file.bin".into(), save_dir: dir.clone(), category: Category::General, size: None, resumable: false,
             parts: vec![], status: Status::Stopped, last_try: String::new(), description: String::new(), connections: 1, speed_limit_kbps: None,
             in_queue: false, queue_id: 0, referer: String::new(), user_agent: String::new(), hls: None, temp_dir: None, server_date: None,
