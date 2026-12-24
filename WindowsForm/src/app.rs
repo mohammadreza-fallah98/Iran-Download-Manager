@@ -39,27 +39,16 @@ struct FileInfo {
 }
 
 struct Grabber {
-    tab: GrabberTab,
-    link_finder: LinkFinder,
     page: String,
     source_page: String,
     types: String,
     links: Vec<(bool, String)>,
     waiting: Option<Receiver<Result<Vec<String>, String>>>,
     error: Option<String>,
-    batch: Option<GrabberBatch>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum GrabberTab { Links, Files }
-
-#[derive(Default)]
-struct LinkFinder {
-    page: String,
-    links: Vec<(bool, String)>,
-    waiting: Option<Receiver<Result<Vec<String>, String>>>,
-    error: Option<String>,
-}
+enum GrabberMode { Link, File }
 
 struct GrabberBatch {
     receiver: Option<Receiver<crate::batch_grabber::Event>>,
@@ -76,55 +65,6 @@ fn grabber_matches(link: &str, types: &str) -> bool {
     let name = net::file_name_from_url(link);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     types.split_whitespace().any(|t| extension_matches(&t.trim_start_matches('.').to_ascii_lowercase(), &ext))
-}
-
-fn link_finder_ui(ui: &mut egui::Ui, finder: &mut LinkFinder, can_scan: bool) -> Option<Vec<String>> {
-    if let Some(rx) = &finder.waiting {
-        if let Ok(result) = rx.try_recv() {
-            finder.waiting = None;
-            match result {
-                Ok(links) => {
-                    finder.error = links.is_empty().then(|| tr("No links found."));
-                    finder.links = links.into_iter().map(|link| (true, link)).collect();
-                }
-                Err(error) => finder.error = Some(error),
-            }
-        } else {
-            ui.ctx().request_repaint();
-        }
-    }
-    ui.horizontal(|ui| {
-        ui.label(tr("Start page"));
-        ui.add(egui::TextEdit::singleline(&mut finder.page).desired_width(420.0).hint_text("https://"));
-        if ui.add_enabled(finder.waiting.is_none() && net::looks_like_url(&finder.page), egui::Button::new(tr("Find links"))).clicked() {
-            let (tx, rx) = channel();
-            let page = finder.page.trim().to_string();
-            std::thread::spawn(move || { let _ = tx.send(net::grab_page_links(&page)); });
-            finder.waiting = Some(rx);
-            finder.links.clear();
-            finder.error = None;
-        }
-    });
-    if finder.waiting.is_some() { ui.spinner(); }
-    if let Some(error) = &finder.error { ui.label(error); }
-    if finder.links.is_empty() { return None; }
-    ui.horizontal(|ui| {
-        ui.label(format!("{} {}", finder.links.len(), tr("links found")));
-        if ui.small_button(tr("Select all")).clicked() { finder.links.iter_mut().for_each(|l| l.0 = true); }
-        if ui.small_button(tr("Select none")).clicked() { finder.links.iter_mut().for_each(|l| l.0 = false); }
-    });
-    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-        for (selected, link) in &mut finder.links { ui.checkbox(selected, link.as_str()); }
-    });
-    let selected: Vec<_> = finder.links.iter().filter(|l| l.0).map(|l| l.1.clone()).collect();
-    let mut scan = false;
-    ui.horizontal(|ui| {
-        if ui.add_enabled(!selected.is_empty(), egui::Button::new(tr("Copy selected links"))).clicked() {
-            ui.ctx().copy_text(selected.join("\n"));
-        }
-        scan = ui.add_enabled(can_scan && !selected.is_empty(), egui::Button::new(tr("Find files in selected links"))).clicked();
-    });
-    scan.then_some(selected)
 }
 
 struct Shot {
@@ -265,6 +205,10 @@ pub struct App {
     scheduler: Option<(u32, bool)>,
     queue_sel: Option<u64>,
     grabber: Option<Grabber>,
+    grabber_batch: Option<GrabberBatch>,
+    batch_form_open: bool,
+    batch_types: String,
+    grabber_menu: egui::menu::MenuRootManager,
     tell_friend: bool,
     about: bool,
     confirm_delete: Option<(Vec<u64>, bool)>,
@@ -580,6 +524,10 @@ impl App {
             scheduler: None,
             queue_sel: None,
             grabber: None,
+            grabber_batch: None,
+            batch_form_open: false,
+            batch_types: Category::ALL.iter().map(|c| c.extensions()).collect::<Vec<_>>().join(" "),
+            grabber_menu: Default::default(),
             tell_friend: false,
             about: false,
             confirm_delete: None,
@@ -1038,10 +986,9 @@ impl App {
                     self.show_add_url();
                     ui.close_menu();
                 }
-                if ui.button(tr("Run site grabber")).clicked() {
-                    self.show_grabber();
-                    ui.close_menu();
-                }
+                ui.menu_button(tr("Grabber"), |ui| {
+                    if let Some(mode) = Self::grabber_menu_choices(ui) { self.show_grabber(mode); }
+                });
                 if ui.button(tr("Add batch download from clipboard")).clicked() {
                     self.add_batch_from_clipboard();
                     ui.close_menu();
@@ -1161,11 +1108,26 @@ impl App {
         self.add_url = Some(clip.trim().to_string());
     }
 
-    fn show_grabber(&mut self) {
-        if self.grabber.is_none() {
-            let types = Category::ALL.iter().map(|c| c.extensions()).collect::<Vec<_>>().join(" ");
-            self.grabber = Some(Grabber { tab: GrabberTab::Files, link_finder: LinkFinder::default(), page: String::new(), source_page: String::new(), types, links: Vec::new(), waiting: None, error: None, batch: None });
+    fn show_grabber(&mut self, mode: GrabberMode) {
+        match mode {
+            GrabberMode::Link => {
+                if self.grabber.is_none() {
+                    let types = Category::ALL.iter().map(|c| c.extensions()).collect::<Vec<_>>().join(" ");
+                    self.grabber = Some(Grabber { page: String::new(), source_page: String::new(), types, links: Vec::new(), waiting: None, error: None });
+                }
+            }
+            GrabberMode::File => self.batch_form_open = true,
         }
+    }
+
+    fn grabber_menu_choices(ui: &mut egui::Ui) -> Option<GrabberMode> {
+        if ui.button(tr("Download from link")).clicked() {
+            ui.close_menu();
+            Some(GrabberMode::Link)
+        } else if ui.button(tr("Download from file")).clicked() {
+            ui.close_menu();
+            Some(GrabberMode::File)
+        } else { None }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1205,9 +1167,16 @@ impl App {
                 self.stop_queue_id(cur_queue);
             }
             ui.separator();
-            if widgets::tool_button(ui, Icon::Grabber, &tr("Grabber"), true, theme).clicked() {
-                self.show_grabber();
+            let grabber_button = widgets::tool_button(ui, Icon::Grabber, &tr("Grabber"), true, theme);
+            egui::menu::MenuRoot::stationary_click_interaction(&grabber_button, &mut self.grabber_menu);
+            let mut grabber_choice = None;
+            if let Some(root) = &*self.grabber_menu {
+                let (response, _) = root.show(&grabber_button, |ui| {
+                    grabber_choice = Self::grabber_menu_choices(ui);
+                });
+                egui::menu::MenuRoot::handle_menu_response(&mut self.grabber_menu, response);
             }
+            if let Some(mode) = grabber_choice { self.show_grabber(mode); }
             if widgets::tool_button(ui, Icon::TellFriend, &tr("Tell a Friend"), true, theme).clicked() {
                 self.tell_friend = true;
             }
@@ -1263,9 +1232,9 @@ impl App {
                 }
             }
         }
-        if widgets::tree_item(ui, 0, None, folder, &tr("Grabber projects"), false, theme).0 {
-            self.show_grabber();
-        }
+        ui.menu_button(tr("Grabber projects"), |ui| {
+            if let Some(mode) = Self::grabber_menu_choices(ui) { self.show_grabber(mode); }
+        });
         let (_, arrow) = widgets::tree_item(ui, 0, Some(self.open_queues), folder, &tr("Queues"), false, theme);
         if arrow {
             self.open_queues = !self.open_queues;
@@ -2005,6 +1974,7 @@ impl App {
         self.options_dialog(ctx);
         self.scheduler_dialog(ctx);
         self.grabber_dialog(ctx);
+        self.batch_grabber_dialog(ctx);
         self.small_dialogs(ctx);
     }
 
@@ -2846,11 +2816,11 @@ impl App {
 
     fn poll_grabber_batch(&mut self) {
         use crate::batch_grabber::Event;
-        let events: Vec<_> = self.grabber.as_ref().and_then(|g| g.batch.as_ref())
+        let events: Vec<_> = self.grabber_batch.as_ref()
             .and_then(|b| b.receiver.as_ref())
             .map(|rx| rx.try_iter().collect()).unwrap_or_default();
         for event in events {
-            let Some(batch) = self.grabber.as_mut().and_then(|g| g.batch.as_mut()) else { break };
+            let Some(batch) = self.grabber_batch.as_mut() else { break };
             match event {
                 Event::Started(total) => batch.total = total,
                 Event::Failed(error) => {
@@ -2893,7 +2863,7 @@ impl App {
                                 h.d.lock().unwrap().in_queue = false;
                                 count += 1;
                             }
-                            if let Some(batch) = self.grabber.as_mut().and_then(|g| g.batch.as_mut()) {
+                            if let Some(batch) = self.grabber_batch.as_mut() {
                                 if batch.added == 0 && count > 0 {
                                     self.view = View::All(None);
                                     self.search.clear();
@@ -2910,7 +2880,9 @@ impl App {
 
     fn grabber_dialog(&mut self, ctx: &egui::Context) {
         self.poll_grabber_batch();
-        let base_dir = self.settings.base_dir.clone();
+        if self.grabber_batch.as_ref().is_some_and(|b| b.receiver.is_some()) {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         let Some(g) = &mut self.grabber else { return };
         if let Some(rx) = &g.waiting {
             if let Ok(res) = rx.try_recv() {
@@ -2926,24 +2898,7 @@ impl App {
         }
         let mut open = true;
         let mut add: Option<bool> = None;
-        egui::Window::new(tr("Grabber")).open(&mut open).default_width(640.0).constrain(true).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut g.tab, GrabberTab::Links, tr("Link Finder"));
-                ui.selectable_value(&mut g.tab, GrabberTab::Files, tr("File Finder"));
-            });
-            ui.separator();
-            if g.tab == GrabberTab::Links {
-                let can_scan = !g.batch.as_ref().is_some_and(|b| b.receiver.is_some()) && !g.types.trim().is_empty();
-                if let Some(pages) = link_finder_ui(ui, &mut g.link_finder, can_scan) {
-                    g.batch = Some(GrabberBatch {
-                        total: pages.len(), receiver: Some(crate::batch_grabber::scan_pages(pages)),
-                        types: g.types.clone(), base_dir: base_dir.clone(), source: tr("Selected links"),
-                        scanned: 0, added: 0, errors: Vec::new(),
-                    });
-                    g.tab = GrabberTab::Files;
-                }
-                return;
-            }
+        egui::Window::new(tr("Download from link")).open(&mut open).default_width(640.0).constrain(true).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr("Start page"));
                 ui.add(egui::TextEdit::singleline(&mut g.page).desired_width(420.0).hint_text(tr("https://")));
@@ -2959,43 +2914,7 @@ impl App {
                     g.links.clear();
                 }
             });
-            ui.horizontal(|ui| {
-                ui.label(tr("File types"));
-                ui.add(egui::TextEdit::singleline(&mut g.types).desired_width(500.0));
-            });
-            ui.label(RichText::new(tr("Type file extensions separated by space (e.g. avi mpg mpeg)")).small().weak());
-            ui.horizontal_wrapped(|ui| {
-                for ext in ["pdf", "zip", "rar", "7z", "mp4", "mkv", "mp3", "jpg", "png", "docx", "xlsx", "exe"] {
-                    let mut checked = g.types.split_whitespace().any(|t| t.trim_start_matches('.').eq_ignore_ascii_case(ext));
-                    if ui.checkbox(&mut checked, ext).changed() {
-                        let mut types: Vec<String> = g.types.split_whitespace().map(str::to_string).collect();
-                        types.retain(|t| !t.trim_start_matches('.').eq_ignore_ascii_case(ext));
-                        if checked { types.push(ext.into()); }
-                        g.types = types.join(" ");
-                    }
-                }
-            });
-            let scanning = g.batch.as_ref().is_some_and(|b| b.receiver.is_some());
-            if ui.add_enabled(!scanning && !g.types.trim().is_empty(), egui::Button::new(tr("Scan from text or Excel file..."))).clicked() {
-                let filter = "Text and spreadsheets (*.txt;*.csv;*.xlsx;*.xlsm;*.xls;*.xlsb;*.ods)|*.txt;*.csv;*.xlsx;*.xlsm;*.xls;*.xlsb;*.ods|All files (*.*)|*.*";
-                if let Some(file) = pick_file_with_filter(false, "", filter) {
-                    g.batch = Some(GrabberBatch {
-                        receiver: Some(crate::batch_grabber::scan_file(file.clone())),
-                        types: g.types.clone(), base_dir: base_dir.clone(), source: file.display().to_string(),
-                        total: 0, scanned: 0, added: 0, errors: Vec::new(),
-                    });
-                }
-            }
-            if let Some(batch) = &mut g.batch {
-                ui.label(&batch.source);
-                ui.label(format!("{} / {} · {} {}", batch.scanned, batch.total, batch.added, tr("downloads added")));
-                if batch.receiver.is_some() {
-                    ui.spinner();
-                    ctx.request_repaint();
-                    if ui.button(tr("Stop scan")).clicked() { batch.receiver = None; }
-                }
-                for error in &batch.errors { ui.label(error); }
-            }
+            Self::grabber_types_ui(ui, &mut g.types);
             ui.separator();
             if g.waiting.is_some() {
                 ui.horizontal(|ui| {
@@ -3068,6 +2987,56 @@ impl App {
         } else if !open {
             self.grabber = None;
         }
+    }
+
+    fn grabber_types_ui(ui: &mut egui::Ui, types: &mut String) {
+            ui.horizontal(|ui| {
+                ui.label(tr("File types"));
+                ui.add(egui::TextEdit::singleline(types).desired_width(500.0));
+            });
+            ui.label(RichText::new(tr("Type file extensions separated by space (e.g. avi mpg mpeg)")).small().weak());
+            ui.horizontal_wrapped(|ui| {
+                for ext in ["pdf", "zip", "rar", "7z", "mp4", "mkv", "mp3", "jpg", "png", "docx", "xlsx", "exe"] {
+                    let mut checked = types.split_whitespace().any(|t| t.trim_start_matches('.').eq_ignore_ascii_case(ext));
+                    if ui.checkbox(&mut checked, ext).changed() {
+                        let mut selected: Vec<String> = types.split_whitespace().map(str::to_string).collect();
+                        selected.retain(|t| !t.trim_start_matches('.').eq_ignore_ascii_case(ext));
+                        if checked { selected.push(ext.into()); }
+                        *types = selected.join(" ");
+                    }
+                }
+            });
+    }
+
+    fn batch_grabber_dialog(&mut self, ctx: &egui::Context) {
+        if !self.batch_form_open { return; }
+        let base_dir = self.settings.base_dir.clone();
+        let mut open = true;
+        egui::Window::new(tr("Download from file")).open(&mut open).default_width(640.0).constrain(true).show(ctx, |ui| {
+            Self::grabber_types_ui(ui, &mut self.batch_types);
+            let scanning = self.grabber_batch.as_ref().is_some_and(|b| b.receiver.is_some());
+            if ui.add_enabled(!scanning && !self.batch_types.trim().is_empty(), egui::Button::new(tr("Scan from text or Excel file..."))).clicked() {
+                let filter = "Text and spreadsheets (*.txt;*.csv;*.xlsx;*.xlsm;*.xls;*.xlsb;*.ods)|*.txt;*.csv;*.xlsx;*.xlsm;*.xls;*.xlsb;*.ods|All files (*.*)|*.*";
+                if let Some(file) = pick_file_with_filter(false, "", filter) {
+                    self.grabber_batch = Some(GrabberBatch {
+                        receiver: Some(crate::batch_grabber::scan_file(file.clone())),
+                        types: self.batch_types.clone(), base_dir: base_dir.clone(), source: file.display().to_string(),
+                        total: 0, scanned: 0, added: 0, errors: Vec::new(),
+                    });
+                }
+            }
+            if let Some(batch) = &mut self.grabber_batch {
+                ui.label(&batch.source);
+                ui.label(format!("{} / {} · {} {}", batch.scanned, batch.total, batch.added, tr("downloads added")));
+                if batch.receiver.is_some() {
+                    ui.spinner();
+                    ctx.request_repaint();
+                    if ui.button(tr("Stop scan")).clicked() { batch.receiver = None; }
+                }
+                for error in &batch.errors { ui.label(error); }
+            }
+        });
+        self.batch_form_open = open;
     }
 
     fn small_dialogs(&mut self, ctx: &egui::Context) {

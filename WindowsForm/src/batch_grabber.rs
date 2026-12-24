@@ -27,12 +27,6 @@ pub fn scan_file(path: PathBuf) -> Receiver<Event> {
     rx
 }
 
-pub fn scan_pages(pages: Vec<String>) -> Receiver<Event> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || scan_pages_into(pages, tx));
-    rx
-}
-
 fn scan_pages_into(pages: Vec<String>, tx: Sender<Event>) {
     if tx.send(Event::Started(pages.len())).is_err() { return; }
     for page in pages {

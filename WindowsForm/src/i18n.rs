@@ -227,8 +227,8 @@ fn dictionary() -> &'static HashMap<&'static str, &'static str> {
 }
 
 const TEXTS: &[(&str, &str)] = &[
-    ("Link Finder", "لینک‌یاب"),
-    ("File Finder", "فایل‌یاب"),
+    ("Download from link", "دانلود از لینک"),
+    ("Download from file", "دانلود از فایل"),
     ("Find links", "یافتن لینک‌ها"),
     ("No links found.", "لینکی پیدا نشد."),
     ("links found", "لینک پیدا شد"),

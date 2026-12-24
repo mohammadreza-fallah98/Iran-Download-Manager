@@ -353,10 +353,6 @@ pub fn grab_links(page_url: &str) -> Result<Vec<String>, String> {
     grab_selected_links(page_url, "[href], [src]")
 }
 
-pub fn grab_page_links(page_url: &str) -> Result<Vec<String>, String> {
-    grab_selected_links(page_url, "a[href], area[href]")
-}
-
 fn grab_selected_links(page_url: &str, selector: &str) -> Result<Vec<String>, String> {
     let resp = get(page_url).call().map_err(describe_error)?;
     let base = resp.get_url().to_string();
@@ -414,13 +410,6 @@ mod tests {
         assert_eq!(extract_links("https://example.com/dir/page", html, "[href], [src]"), vec![
             "https://example.com/a.zip?x=1&y=2", "https://example.com/files/clip.mp4", "https://cdn.example/p.png",
         ]);
-    }
-
-    #[test]
-    fn link_finder_only_returns_anchors_and_areas() {
-        let html = r#"<a href="/page">Page</a><img src="/image.jpg"><link href="/style.css"><area href="/other">"#;
-        assert_eq!(extract_links("https://example.com/", html, "a[href], area[href]"),
-            ["https://example.com/page", "https://example.com/other"]);
     }
 
     #[test]
