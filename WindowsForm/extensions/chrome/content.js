@@ -58,9 +58,110 @@ function sendDownload(anchor) {
   API.runtime.sendMessage({ type: "ADD_DOWNLOAD", url: anchor.href, referrer: location.href, fileName: "" });
 }
 
+// Badges live in one layer outside the page's layout and are drawn on top of their links,
+// so the site's elements never move.
+const REPOSITION_MS = 500; // catches layout changes that fire no event (animations, lazy content)
+const badges = new Map(); // anchor -> badge button
+const injected = new WeakSet();
+const intercepted = new WeakSet();
+let layerHost = null;
+let layerRoot = null;
+let framePending = false;
+
+function createLayer() {
+  // Shadow DOM keeps the site's CSS from overriding the badges
+  layerHost = document.createElement("div");
+  layerHost.style.cssText = "all:initial !important; position:fixed !important; top:0 !important; left:0 !important; width:0 !important; height:0 !important; z-index:2147483647 !important;";
+  layerRoot = layerHost.attachShadow({ mode: "closed" });
+  const style = document.createElement("style");
+  style.textContent = `
+      button {
+        all: unset; box-sizing: border-box; position: fixed; white-space: nowrap; direction: ltr;
+        padding: 1px 6px; background: ${BADGE_COLOR}; color: #fff; border-radius: 3px;
+        font: 11px/16px sans-serif; cursor: pointer; user-select: none;
+        box-shadow: 0 1px 4px rgba(0,0,0,.4);
+      }
+      button:hover { filter: brightness(1.2); }
+      button:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+  `;
+  layerRoot.append(style);
+  window.addEventListener("scroll", schedulePosition, { capture: true, passive: true });
+  window.addEventListener("resize", schedulePosition, { passive: true });
+  setInterval(schedulePosition, REPOSITION_MS);
+}
+
+function createBadge(anchor) {
+  // Built with DOM calls only
+  const button = document.createElement("button");
+  button.type = "button";
+  button.title = "Download with Iran Download Manager";
+  button.textContent = "⬇ IDM";
+  button.addEventListener("click", e => {
+    e.preventDefault();
+    e.stopPropagation();
+    sendDownload(anchor);
+  });
+  return button;
+}
+
+// The visible box of the link; some links have an empty box and only their children are drawn
+function linkRect(anchor) {
+  for (const el of [anchor, ...anchor.children]) {
+    const rect = el.getClientRects()[0];
+    if (rect && rect.width > 0 && rect.height > 0) return rect;
+  }
+  return null;
+}
+
+// Null when the link is hidden, off screen, or covered (sticky header, dialog, ...)
+function visibleRect(anchor) {
+  if (anchor.checkVisibility && !anchor.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return null;
+  const rect = linkRect(anchor);
+  if (!rect || rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth) return null;
+  const x = Math.min(Math.max(rect.left + rect.width / 2, 0), window.innerWidth - 1);
+  const y = Math.min(Math.max(rect.top + rect.height / 2, 0), window.innerHeight - 1);
+  const top = anchor.getRootNode().elementFromPoint(x, y);
+  return !top || top === layerHost || anchor.contains(top) ? rect : null;
+}
+
+function positionBadges() {
+  framePending = false;
+  if (!layerHost.isConnected) document.documentElement.append(layerHost);
+  for (const [anchor, badge] of badges) {
+    if (!anchor.isConnected) {
+      badge.remove();
+      badges.delete(anchor);
+      injected.delete(anchor);
+      continue;
+    }
+    const rect = visibleRect(anchor);
+    badge.style.display = rect ? "block" : "none";
+    if (!rect) continue;
+    // Top-right corner, inside the link
+    badge.style.left = `${Math.max(0, rect.right - badge.offsetWidth)}px`;
+    badge.style.top = `${rect.top}px`;
+  }
+}
+
+function schedulePosition() {
+  if (framePending) return;
+  framePending = true;
+  requestAnimationFrame(positionBadges);
+}
+
 function injectButton(anchor) {
-  if (anchor.dataset.idmInjected) return;
-  anchor.dataset.idmInjected = "1";
+  if (injected.has(anchor)) return;
+  injected.add(anchor);
+
+  if (!layerHost) createLayer();
+  const badge = createBadge(anchor);
+  badges.set(anchor, badge);
+  layerRoot.append(badge);
+  schedulePosition();
+
+  // A link that was removed and added again keeps its earlier click listener
+  if (intercepted.has(anchor)) return;
+  intercepted.add(anchor);
 
   // Intercept direct click on the link itself
   anchor.addEventListener("click", e => {
@@ -72,36 +173,6 @@ function injectButton(anchor) {
     e.stopPropagation();
     sendDownload(anchor);
   }, true);
-
-  // Shadow DOM keeps the site's CSS from overriding cursor / pointer-events
-  const host = document.createElement("span");
-  host.style.cssText = "display:inline-block !important; vertical-align:middle !important; margin-left:4px !important; pointer-events:auto !important; cursor:pointer !important;";
-  const root = host.attachShadow({ mode: "closed" });
-  const style = document.createElement("style");
-  style.textContent = `
-      :host { all: initial; }
-      button {
-        all: unset; box-sizing: border-box; display: inline-block;
-        padding: 1px 6px; background: ${BADGE_COLOR}; color: #fff; border-radius: 3px;
-        font: 11px/16px sans-serif; cursor: pointer !important; pointer-events: auto !important;
-        user-select: none; transition: filter .12s, transform .12s;
-      }
-      button:hover { filter: brightness(1.2); transform: translateY(-1px); }
-      button:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
-  `;
-  // Built with DOM calls only
-  const button = document.createElement("button");
-  button.type = "button";
-  button.setAttribute("role", "button");
-  button.title = "Download with Iran Download Manager";
-  button.textContent = "⬇ IDM";
-  root.append(style, button);
-  button.addEventListener("click", e => {
-    e.preventDefault();
-    e.stopPropagation();
-    sendDownload(anchor);
-  });
-  anchor.insertAdjacentElement("afterend", host);
 }
 
 function scanLinks() {

@@ -13,6 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
+mod popup;
+mod queue_window;
+use queue_window::QueueWindow;
+
 const SCREENSHOT_FRAME: u32 = 120;
 const SAVE_EVERY: Duration = Duration::from_secs(3);
 const CLIPBOARD_EVERY: Duration = Duration::from_secs(1);
@@ -161,11 +165,10 @@ struct RenameDlg {
 
 pub struct App {
     drag_anchor: Option<u64>,
+    /// Rows being dragged towards a queue in the sidebar.
+    row_drag: Vec<u64>,
     last_clicked: Option<u64>,
     size_col_x: Option<(f32, f32)>,
-    /// Rows being dragged to a queue, and where the queue rows of the sidebar are on screen.
-    drag_items: Vec<u64>,
-    queue_rects: Vec<(u32, egui::Rect)>,
     queue_pick: Option<(Vec<u64>, u32)>,
     update_rx: Option<Receiver<Result<String, String>>>,
     refresh_check: Option<(u64, String, Receiver<Result<ProbeInfo, String>>)>,
@@ -201,9 +204,13 @@ pub struct App {
     progress_tab_limiter: HashSet<u64>,
     complete: Vec<u64>,
     options: Option<(Settings, OptionsTab)>,
-    /// Queue edit window: (queue id, showing the files tab).
-    scheduler: Option<(u32, bool)>,
-    queue_sel: Option<u64>,
+    queue_window: Option<QueueWindow>,
+    queue_started: HashMap<u32, Instant>,
+    /// Running queues that have started at least one file.
+    queues_worked: HashSet<u32>,
+    retry_counts: HashMap<u64, u32>,
+    exit_requested: bool,
+    marquee_from: Option<egui::Pos2>,
     grabber: Option<Grabber>,
     grabber_batch: Option<GrabberBatch>,
     batch_form_open: bool,
@@ -213,6 +220,8 @@ pub struct App {
     about: bool,
     confirm_delete: Option<(Vec<u64>, bool)>,
     confirm_redownload: Option<u64>,
+    /// "Do not ask again" box of the delete dialog.
+    delete_remember: bool,
     queues_running: HashSet<u32>,
     queue_edit: Option<(Option<u32>, String)>,
     clipboard: Option<arboard::Clipboard>,
@@ -348,8 +357,20 @@ fn run_after_download(command: &str, path: &Path) {
 }
 
 /// Opens (or saves to) a file chosen in the Windows file dialog.
+/// Every distinct download address found in free text, in order of appearance.
+fn urls_in_text(text: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || c == '"' || c == '<' || c == '>') {
+        let w = word.trim_matches(|c| c == ',' || c == ';');
+        if net::looks_like_url(w) && !urls.iter().any(|u| u == w) {
+            urls.push(w.to_string());
+        }
+    }
+    urls
+}
+
 fn pick_file(save: bool, default_name: &str) -> Option<PathBuf> {
-    pick_file_with_filter(save, default_name, "Download list (*.json)|*.json|All files (*.*)|*.*")
+    pick_file_with_filter(save, default_name, "Download list (*.json)|*.json|Text file, one link per line (*.txt)|*.txt|All files (*.*)|*.*")
 }
 
 fn pick_file_with_filter(save: bool, default_name: &str, filter: &str) -> Option<PathBuf> {
@@ -457,6 +478,7 @@ impl App {
         let mut saved: SavedState = data_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         saved.settings.run_on_startup = startup_is_registered();
         saved.settings.decrypt_secrets();
+        saved.settings.migrate_schedule();
         if shot.is_some() && std::env::var("IDM_LANG").is_ok_and(|v| v == "fa") {
             saved.settings.language = Language::Persian;
         }
@@ -479,6 +501,7 @@ impl App {
             })
             .collect();
         let mut clipboard = if shot.is_some() { None } else { arboard::Clipboard::new().ok() };
+        let launch_queues: HashSet<u32> = saved.settings.queues.iter().filter(|q| q.schedule.start_on_launch && shot.is_none()).map(|q| q.id).collect();
         let last_clip = clipboard.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default();
         App {
             downloads,
@@ -496,10 +519,9 @@ impl App {
             add_url: None,
             notice: None,
             drag_anchor: None,
+            row_drag: Vec::new(),
             last_clicked: None,
             size_col_x: None,
-            drag_items: Vec::new(),
-            queue_rects: Vec::new(),
             queue_pick: None,
             update_rx: None,
             refresh_check: None,
@@ -521,8 +543,12 @@ impl App {
             progress_tab_limiter: HashSet::new(),
             complete: Vec::new(),
             options: None,
-            scheduler: None,
-            queue_sel: None,
+            queue_window: None,
+            queue_started: HashMap::new(),
+            queues_worked: HashSet::new(),
+            retry_counts: HashMap::new(),
+            exit_requested: false,
+            marquee_from: None,
             grabber: None,
             grabber_batch: None,
             batch_form_open: false,
@@ -532,7 +558,8 @@ impl App {
             about: false,
             confirm_delete: None,
             confirm_redownload: None,
-            queues_running: HashSet::new(),
+            delete_remember: false,
+            queues_running: launch_queues,
             queue_edit: None,
             clipboard,
             last_clip,
@@ -699,7 +726,9 @@ impl App {
     /// Starts every queue (scheduler, menus).
     fn start_queue(&mut self) {
         let ids: Vec<u32> = self.settings.queues.iter().map(|q| q.id).collect();
-        self.queues_running.extend(ids);
+        for id in ids {
+            self.start_queue_id(id);
+        }
     }
 
     fn stop_queue(&mut self) {
@@ -713,6 +742,14 @@ impl App {
 
     fn start_queue_id(&mut self, id: u32) {
         self.queues_running.insert(id);
+        self.queue_started.insert(id, Instant::now());
+        self.queues_worked.remove(&id);
+        for h in &self.downloads {
+            let d = h.d.lock().unwrap();
+            if d.queue_id == id {
+                self.retry_counts.remove(&d.id);
+            }
+        }
     }
 
     fn stop_queue_id(&mut self, id: u32) {
@@ -723,6 +760,10 @@ impl App {
                 engine::stop(h);
             }
         }
+    }
+
+    fn queue_download_ids(&self, queue_id: u32) -> Vec<u64> {
+        self.downloads.iter().filter_map(|h| { let d = h.d.lock().unwrap(); (d.in_queue && d.queue_id == queue_id).then_some(d.id) }).collect()
     }
 
     fn delete_queue(&mut self, id: u32) {
@@ -745,7 +786,7 @@ impl App {
         let target = *target;
         let mut ok = false;
         let mut cancel = false;
-        egui::Window::new(if target.is_some() { "Rename queue" } else { "New queue" }).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "queue_edit", if target.is_some() { tr("Rename") } else { tr("New queue") }, 320.0, |ui| {
             let r = ui.add_sized([280.0, 22.0], egui::TextEdit::singleline(name).hint_text(tr("Queue name")));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 ok = true;
@@ -756,6 +797,7 @@ impl App {
                 cancel = ui.button(tr("Cancel")).clicked();
             });
         });
+        cancel |= closed;
         if cancel {
             self.queue_edit = None;
         } else if ok {
@@ -836,35 +878,15 @@ impl App {
         let minute = chrono::Local::now().format("%H:%M").to_string();
         if minute != self.last_minute {
             if !self.last_minute.is_empty() {
-                let ids: Vec<u32> = self.settings.queues.iter().map(|q| q.id).collect();
-                for id in ids {
-                    let (start, stop) = {
-                        let (se, sa, pe, pa) = self.settings.schedule_mut(id);
-                        (*se && minute == sa.trim(), *pe && minute == pa.trim())
-                    };
-                    if start {
-                        sound::play(&self.settings.sounds.scheduler_start);
-                        self.start_queue_id(id);
-                    }
-                    if stop {
-                        sound::play(&self.settings.sounds.scheduler_stop);
-                        self.stop_queue_id(id);
-                    }
-                }
+                self.run_schedules(&minute);
             }
             self.last_minute = minute;
         }
 
-        for qid in self.queues_running.clone() {
-            let running = self.downloads.iter().filter(|h| { let d = h.d.lock().unwrap(); d.in_queue && d.queue_id == qid && d.is_running() }).count() as u32;
-            let mut waiting: Vec<Handle> = self.downloads.iter().filter(|h| { let d = h.d.lock().unwrap(); d.in_queue && d.queue_id == qid && d.status == Status::Stopped }).cloned().collect();
-            waiting.sort_by_key(|h| std::cmp::Reverse(h.d.lock().unwrap().priority));
-            if running == 0 && waiting.is_empty() {
-                self.queues_running.remove(&qid);
-            }
-            for h in waiting.into_iter().take(self.settings.max_at_once.saturating_sub(running) as usize) {
-                engine::start(&h);
-            }
+        self.run_queues();
+        if std::mem::take(&mut self.exit_requested) {
+            self.really_exit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         if self.settings.watch_clipboard && now.duration_since(self.last_clip_check) >= CLIPBOARD_EVERY && self.file_info.is_none() && self.add_url.is_none() {
@@ -932,10 +954,11 @@ impl App {
         self.quota_last_total = total;
         if self.quota_hit {
             let mut ok = false;
-            egui::Window::new(tr("Download limit reached")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, "quota_hit", tr("Download limit reached"), 420.0, |ui| {
                 ui.label(format!("{} MB were downloaded in the last {} hour(s). Downloads were stopped.", self.settings.quota.megabytes, self.settings.quota.hours));
                 ok = ui.button(tr("OK")).clicked();
             });
+            ok |= closed;
             if ok {
                 self.quota_hit = false;
                 self.quota_window_start = now;
@@ -961,10 +984,11 @@ impl App {
         if let Some((action, force, started)) = self.power_countdown {
             let left = POWER_COUNTDOWN_SECS.saturating_sub(started.elapsed().as_secs());
             let mut cancel = false;
-            egui::Window::new(tr("Downloads finished")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, "countdown", tr("Downloads finished"), 380.0, |ui| {
                 ui.label(format!("The computer will do: {} in {left} seconds.", action.label()));
                 cancel = ui.button(tr("Cancel")).clicked();
             });
+            cancel |= closed;
             if cancel {
                 self.power_countdown = None;
                 self.after_all = AfterAll::Nothing;
@@ -1000,6 +1024,14 @@ impl App {
                 }
                 if ui.button(tr("Import list...")).clicked() {
                     self.import_list();
+                    ui.close_menu();
+                }
+                if ui.button(tr("Export links to clipboard")).clicked() {
+                    self.export_to_clipboard();
+                    ui.close_menu();
+                }
+                if ui.button(tr("Import links from clipboard")).clicked() {
+                    self.import_from_clipboard();
                     ui.close_menu();
                 }
                 ui.separator();
@@ -1047,7 +1079,7 @@ impl App {
                     ui.close_menu();
                 }
                 if ui.button(tr("Scheduler...")).clicked() {
-                    self.scheduler = Some((self.current_queue(), false));
+                    self.open_queue_window(self.current_queue());
                     ui.close_menu();
                 }
                 ui.separator();
@@ -1156,7 +1188,7 @@ impl App {
                 self.options = Some((self.settings.clone(), OptionsTab::General));
             }
             if widgets::tool_button(ui, Icon::Scheduler, &tr("Scheduler"), true, theme).clicked() {
-                self.scheduler = Some((self.current_queue(), false));
+                self.open_queue_window(self.current_queue());
             }
             let cur_queue = self.current_queue();
             let cur_running = self.queues_running.contains(&cur_queue);
@@ -1213,7 +1245,7 @@ impl App {
                 _ => count(&|s, _| s == Status::Complete),
             };
             let label = if n > 0 { format!("{} ({n})", tr(name)) } else { tr(name) };
-            let (clicked, arrow) = widgets::tree_item(ui, 0, Some(open), folder, &label, self.view == make(None), theme);
+            let (clicked, arrow, _) = widgets::tree_item(ui, 0, Some(open), folder, &label, self.view == make(None), theme);
             if clicked {
                 self.view = make(None);
             }
@@ -1235,56 +1267,22 @@ impl App {
         ui.menu_button(tr("Grabber projects"), |ui| {
             if let Some(mode) = Self::grabber_menu_choices(ui) { self.show_grabber(mode); }
         });
-        let (_, arrow) = widgets::tree_item(ui, 0, Some(self.open_queues), folder, &tr("Queues"), false, theme);
+        let (_, arrow, resp) = widgets::tree_item(ui, 0, Some(self.open_queues), folder, &tr("Queues"), false, theme);
         if arrow {
             self.open_queues = !self.open_queues;
         }
+        self.queue_context_menu(&resp, None);
         if self.open_queues {
             let queues = self.settings.queues.clone();
-            let mut queue_action: Option<(u32, u8)> = None;
-            self.queue_rects.clear();
             for q in &queues {
                 let n = self.downloads.iter().filter(|h| { let d = h.d.lock().unwrap(); d.in_queue && d.queue_id == q.id }).count();
                 let label = if n > 0 { format!("{} ({n})", tr(&q.name)) } else { tr(&q.name) };
-                let (clicked, _, resp) = widgets::tree_item_resp(ui, 1, None, Color32::from_rgb(80, 150, 220), &label, self.view == View::Queue(q.id), theme);
-                if clicked {
+                let (clicked, _, resp) = widgets::tree_item(ui, 1, None, Color32::from_rgb(80, 150, 220), &label, self.view == View::Queue(q.id), theme);
+                if clicked || resp.secondary_clicked() {
                     self.view = View::Queue(q.id);
                 }
-                self.queue_rects.push((q.id, resp.rect));
-                let qid = q.id;
-                let running = self.queues_running.contains(&qid);
-                resp.context_menu(|ui| {
-                    let mut item = |ui: &mut egui::Ui, text: &str, enabled: bool, code: u8| {
-                        if ui.add_enabled(enabled, egui::Button::new(tr(text))).clicked() {
-                            queue_action = Some((qid, code));
-                            ui.close_menu();
-                        }
-                    };
-                    item(ui, "Start", !running && n > 0, 0);
-                    item(ui, "Stop", running, 1);
-                    ui.separator();
-                    item(ui, "Edit queue", true, 2);
-                    item(ui, "Scheduler", true, 3);
-                    item(ui, "Clear", n > 0 && !running, 4);
-                    ui.separator();
-                    item(ui, "Create new queue", true, 5);
-                });
-            }
-            match queue_action {
-                Some((id, 0)) => self.start_queue_id(id),
-                Some((id, 1)) => self.stop_queue_id(id),
-                Some((id, 2)) => self.scheduler = Some((id, true)),
-                Some((id, 3)) => self.scheduler = Some((id, false)),
-                Some((id, 4)) => {
-                    for h in &self.downloads {
-                        let mut d = h.d.lock().unwrap();
-                        if d.queue_id == id && !d.is_running() {
-                            d.in_queue = false;
-                        }
-                    }
-                }
-                Some((_, 5)) => self.queue_edit = Some((None, String::new())),
-                _ => {}
+                self.queue_context_menu(&resp, Some(q.id));
+                self.queue_drop_target(ui, resp.rect, q.id);
             }
             ui.horizontal(|ui| {
                 ui.add_space(14.0);
@@ -1298,9 +1296,81 @@ impl App {
                     if id != MAIN_QUEUE_ID && ui.small_button(tr("Delete")).on_hover_text(tr("Delete this queue; its files go back to the main queue")).clicked() {
                         self.delete_queue(id);
                     }
+                    let ids = self.queue_download_ids(id);
+                    if ui.add_enabled(!ids.is_empty(), egui::Button::new(tr("Clear")).small()).on_hover_text(tr("Delete all downloads in this queue from the list")).clicked() {
+                        self.confirm_delete = Some((ids, false));
+                    }
                 }
             });
         }
+    }
+
+    /// Highlights a queue under dragged rows and moves them there when the mouse is released.
+    fn queue_drop_target(&mut self, ui: &egui::Ui, rect: egui::Rect, queue_id: u32) {
+        // Normal hover is off while another widget is dragged, so the pointer position is tested directly
+        if self.row_drag.is_empty() || !ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| rect.contains(p) && ui.clip_rect().contains(p)) {
+            return;
+        }
+        let color = widgets::palette(self.settings.theme).list_sel_border;
+        ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(2.0_f32, color), egui::StrokeKind::Inside);
+        if ui.input(|i| i.pointer.primary_released()) {
+            for id in std::mem::take(&mut self.row_drag) {
+                if let Some(h) = self.find(id) {
+                    let mut d = h.d.lock().unwrap();
+                    // Finished files cannot be queued, same as in the row menu
+                    if d.status != Status::Complete {
+                        d.in_queue = true;
+                        d.queue_id = queue_id;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Right-click menu of the queues tree; `None` is the "Queues" node, which stands for all queues.
+    fn queue_context_menu(&mut self, resp: &egui::Response, queue: Option<u32>) {
+        resp.context_menu(|ui| {
+            let matches = |d: &Download| d.in_queue && queue.is_none_or(|id| d.queue_id == id);
+            let running = queue.map_or(!self.queues_running.is_empty(), |id| self.queues_running.contains(&id))
+                || self.downloads.iter().any(|h| { let d = h.d.lock().unwrap(); matches(&d) && d.is_running() });
+            let ids = queue.map(|id| self.queue_download_ids(id)).unwrap_or_default();
+            let item = |ui: &mut egui::Ui, label: &str, enabled: bool| {
+                let clicked = ui.add_enabled(enabled, egui::Button::new(tr(label))).clicked();
+                if clicked {
+                    ui.close_menu();
+                }
+                clicked
+            };
+            if item(ui, "Start now", true) {
+                match queue {
+                    Some(id) => self.start_queue_id(id),
+                    None => self.start_queue(),
+                }
+            }
+            if item(ui, "Stop", running) {
+                match queue {
+                    Some(id) => self.stop_queue_id(id),
+                    None => self.stop_queue(),
+                }
+            }
+            ui.separator();
+            if item(ui, "Edit queue", queue.is_some()) {
+                if let Some(id) = queue {
+                    self.open_queue_window(id);
+                }
+            }
+            if item(ui, "Schedule", true) {
+                self.open_queue_window(queue.unwrap_or(MAIN_QUEUE_ID));
+            }
+            ui.separator();
+            if item(ui, "Clear", !ids.is_empty()) {
+                self.confirm_delete = Some((ids, false));
+            }
+            ui.separator();
+            if item(ui, "Create new queue", true) {
+                self.queue_edit = Some((None, String::new()));
+            }
+        });
     }
 
     fn list(&mut self, ui: &mut egui::Ui) {
@@ -1320,6 +1390,7 @@ impl App {
         let mut clicked: Option<(u64, bool)> = None;
         let mut clicked_shift = false;
         let mut drag_start: Option<u64> = None;
+        let mut drag_on_name = false;
         let mut row_rects: Vec<(u64, egui::Rect)> = Vec::new();
         let mut size_rect: Option<egui::Rect> = None;
         let mut double: Option<u64> = None;
@@ -1330,6 +1401,7 @@ impl App {
         let painter = ui.painter().clone();
         let sep_color = pal.border;
         ui.style_mut().interaction.selectable_labels = false;
+        let area = ui.available_rect_before_wrap();
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
@@ -1358,9 +1430,10 @@ impl App {
                 body.rows(21.0, rows.len(), |mut row| {
                     let d = &rows[row.index()];
                     row.set_selected(self.selected.contains(&d.id));
-                    row.col(|ui| {
+                    let mut name_end = 0.0_f32;
+                    let (name_rect, _) = row.col(|ui| {
                         widgets::file_icon(ui, d.category);
-                        ui.label(&d.file_name);
+                        name_end = ui.label(&d.file_name).rect.right();
                     });
                     row.col(|ui| {
                         ui.label(d.size.map(widgets::fmt_size).unwrap_or_default());
@@ -1395,6 +1468,7 @@ impl App {
                     row_rects.push((d.id, resp.rect));
                     if resp.drag_started() {
                         drag_start = Some(d.id);
+                        drag_on_name = resp.ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| p.x >= name_rect.left() && p.x <= name_end.min(name_rect.right()));
                     }
                     if resp.clicked() {
                         clicked = Some((d.id, resp.ctx.input(|i| i.modifiers.command)));
@@ -1460,7 +1534,9 @@ impl App {
         }
         let index_of = |id: u64| rows.iter().position(|d| d.id == id);
         if let Some((id, add)) = clicked {
-            match (clicked_shift, self.last_clicked.and_then(index_of), index_of(id)) {
+            // Without an earlier click, the range starts at the first selected row on screen
+            let anchor = self.last_clicked.and_then(index_of).or_else(|| rows.iter().position(|d| self.selected.contains(&d.id)));
+            match (clicked_shift, anchor, index_of(id)) {
                 // Shift+click selects the whole range from the last clicked row
                 (true, Some(a), Some(b)) => {
                     if !add {
@@ -1484,54 +1560,56 @@ impl App {
             }
         }
         // Drag over the rows with the mouse: everything between the first row and the one under the pointer
-        if let Some(id) = drag_start {
-            if self.selected.contains(&id) {
-                self.drag_items = self.selected.iter().copied().collect();
+        // A press with Shift must keep the earlier anchor, otherwise the range collapses to one row
+        if let Some(id) = drag_start.filter(|_| !ui.input(|i| i.modifiers.shift)) {
+            // Dragging a selected row or a file name moves rows; dragging elsewhere selects a range
+            if self.selected.contains(&id) || drag_on_name {
+                if !self.selected.contains(&id) {
+                    self.selected.clear();
+                    self.selected.insert(id);
+                }
+                self.row_drag = rows.iter().map(|d| d.id).filter(|i| self.selected.contains(i)).collect();
             } else {
                 self.drag_anchor = Some(id);
-                self.last_clicked = Some(id);
+            }
+            self.last_clicked = Some(id);
+        }
+        // The sidebar is drawn before this list, so a drop on a queue has already been handled
+        if !self.row_drag.is_empty() {
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.row_drag.clear();
+            } else if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                let count = self.row_drag.len();
+                egui::Area::new(egui::Id::new("row_drag_hint")).order(egui::Order::Tooltip).fixed_pos(pos + egui::vec2(14.0, 10.0)).interactable(false).show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.add(egui::Label::new(format!("{count} ⬇")).extend()));
+                });
             }
         }
-        if !self.drag_items.is_empty() {
-            let ctx = ui.ctx().clone();
-            let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
-            let target = pos.and_then(|p| self.queue_rects.iter().find(|(_, r)| r.contains(p)).map(|(id, r)| (*id, *r)));
-            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            ctx.request_repaint();
-            if down {
-                if let Some(p) = pos {
-                    if let Some((_, r)) = target {
-                        ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drag_target"))).rect_stroke(r, 0.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(0, 160, 255)), egui::StrokeKind::Inside);
-                    }
-                    egui::Area::new(egui::Id::new("drag_ghost")).order(egui::Order::Tooltip).fixed_pos(p + egui::vec2(14.0, 14.0)).interactable(false).show(&ctx, |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.label(format!("{} {}", self.drag_items.len(), tr("file(s) - drop on a queue")));
-                        });
-                    });
-                }
-            } else {
-                if let Some((qid, _)) = target {
-                    for id in std::mem::take(&mut self.drag_items) {
-                        if let Some(h) = self.find(id) {
-                            let mut d = h.d.lock().unwrap();
-                            if d.status != Status::Complete {
-                                d.in_queue = true;
-                                d.queue_id = qid;
-                            }
-                        }
-                    }
-                    self.save_state();
-                }
-                self.drag_items.clear();
+        // Rubber band: a drag that starts on a row (not moving it) or on the empty area below the rows
+        let (down, pos, origin, dragging) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.pointer.press_origin(), i.pointer.is_decidedly_dragging()));
+        if !down {
+            self.drag_anchor = None;
+            self.marquee_from = None;
+        } else if self.marquee_from.is_none() && self.row_drag.is_empty() && dragging {
+            let top = size_rect.map_or(area.top(), |r| r.bottom());
+            let body = egui::Rect::from_min_max(egui::pos2(area.left(), top), area.max);
+            // The scroll bar and windows above the list must not start a selection
+            let scroll_bar = ui.spacing().scroll.bar_width + 4.0;
+            self.marquee_from = origin.filter(|p| body.contains(*p) && p.x < body.right() - scroll_bar && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()));
+            if self.marquee_from.is_some() && self.drag_anchor.is_none() && !ui.input(|i| i.modifiers.command) {
+                self.selected.clear();
             }
         }
-        if let Some(anchor) = self.drag_anchor {
-            let (down, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
-            if !down {
-                self.drag_anchor = None;
-            } else if let (Some(pos), Some(a)) = (pos, index_of(anchor)) {
-                if !row_rects.is_empty() {
-                    let cur = row_rects.iter().position(|(_, r)| pos.y >= r.top() && pos.y <= r.bottom()).unwrap_or(if pos.y < row_rects[0].1.top() { 0 } else { row_rects.len() - 1 });
+        if let (Some(from), Some(pos)) = (self.marquee_from, pos) {
+            let band = egui::Rect::from_two_pos(from, pos).intersect(area);
+            let color = widgets::palette(self.settings.theme).list_sel_border;
+            ui.painter().rect(band, 0.0, color.gamma_multiply(0.25), egui::Stroke::new(1.0_f32, color), egui::StrokeKind::Inside);
+            let touched = |r: &egui::Rect| r.top() <= band.bottom() && r.bottom() >= band.top();
+            let anchor = self.drag_anchor.and_then(index_of);
+            if let Some(a) = anchor {
+                // Index range from the first row, so rows scrolled out of view stay selected
+                if let Some(cur) = row_rects.iter().position(|(_, r)| pos.y >= r.top() && pos.y <= r.bottom()).or_else(|| row_rects.len().checked_sub(1).map(|last| if pos.y < row_rects[0].1.top() { 0 } else { last })) {
                     let b = index_of(row_rects[cur].0).unwrap_or(a);
                     if !ui.input(|i| i.modifiers.command) {
                         self.selected.clear();
@@ -1540,6 +1618,11 @@ impl App {
                         self.selected.insert(d.id);
                     }
                 }
+            } else {
+                if !ui.input(|i| i.modifiers.command) {
+                    self.selected.clear();
+                }
+                self.selected.extend(row_rects.iter().filter(|(_, r)| touched(r)).map(|(id, _)| *id));
             }
         }
         if let Some(id) = double {
@@ -1650,13 +1733,13 @@ impl App {
     /// Adds every address found in the clipboard text to the queue (nothing starts).
     fn add_batch_from_clipboard(&mut self) {
         let text = self.clipboard.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default();
-        let mut urls: Vec<String> = Vec::new();
-        for word in text.split(|c: char| c.is_whitespace() || c == '"' || c == '<' || c == '>') {
-            let w = word.trim_matches(|c| c == ',' || c == ';');
-            if net::looks_like_url(w) && !urls.iter().any(|u| u == w) {
-                urls.push(w.to_string());
-            }
-        }
+        let (added, skipped) = self.add_urls(urls_in_text(&text), "Added from clipboard", true);
+        self.view = View::Queue(MAIN_QUEUE_ID);
+        self.notice = Some(if added == 0 && skipped == 0 { "No download addresses were found in the clipboard.".to_string() } else { format!("{added} address(es) added to the queue, {skipped} already in the list.") });
+    }
+
+    /// Adds new stopped downloads for the addresses; returns (added, already listed).
+    fn add_urls(&mut self, urls: Vec<String>, description: &str, in_queue: bool) -> (usize, usize) {
         let (mut added, mut skipped) = (0, 0);
         for url in urls {
             if self.downloads.iter().any(|h| h.d.lock().unwrap().url == url) {
@@ -1666,19 +1749,39 @@ impl App {
             let name = stream_file_name(&url, &net::file_name_from_url(&url));
             let category = Category::for_file(&name);
             let dir = self.settings.folder_for(category);
-            let h = self.new_download(&url, &name, category, dir, "Added from clipboard".into(), None);
-            h.d.lock().unwrap().in_queue = true;
+            let h = self.new_download(&url, &name, category, dir, description.into(), None);
+            h.d.lock().unwrap().in_queue = in_queue;
             added += 1;
         }
-        self.view = View::Queue(MAIN_QUEUE_ID);
-        self.notice = Some(if added == 0 && skipped == 0 { "No download addresses were found in the clipboard.".to_string() } else { format!("{added} address(es) added to the queue, {skipped} already in the list.") });
+        (added, skipped)
+    }
+
+    fn export_to_clipboard(&mut self) {
+        let urls: Vec<String> = self.downloads.iter().map(|h| h.d.lock().unwrap().url.clone()).collect();
+        let text = urls.join("\r\n");
+        let copied = self.clipboard.as_mut().is_some_and(|c| c.set_text(text.clone()).is_ok());
+        if copied {
+            // Our own copy must not be picked up by the clipboard watcher
+            self.last_clip = text;
+        }
+        self.notice = Some(if copied { format!("{} link(s) copied to the clipboard.", urls.len()) } else { "Export failed: the clipboard is not available.".to_string() });
+    }
+
+    fn import_from_clipboard(&mut self) {
+        let text = self.clipboard.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default();
+        let (added, skipped) = self.add_urls(urls_in_text(&text), "Imported from clipboard", false);
+        self.notice = Some(format!("{added} download(s) imported, {skipped} already in the list."));
     }
 
     fn export_list(&mut self) {
         let Some(path) = pick_file(true, "downloads-export.json") else { return };
         let list: Vec<Download> = self.downloads.iter().map(|h| h.d.lock().unwrap().clone()).collect();
-        let body = serde_json::json!({ "version": 1, "downloads": list });
-        self.notice = Some(match serde_json::to_string_pretty(&body).map_err(|e| e.to_string()).and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string())) {
+        let body = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) {
+            Ok(list.iter().map(|d| format!("{}\r\n", d.url)).collect())
+        } else {
+            serde_json::to_string_pretty(&serde_json::json!({ "version": 1, "downloads": list })).map_err(|e| e.to_string())
+        };
+        self.notice = Some(match body.and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string())) {
             Ok(()) => format!("{} download(s) exported to {}", list.len(), path.display()),
             Err(e) => format!("Export failed: {e}"),
         });
@@ -1690,7 +1793,21 @@ impl App {
         struct Export {
             downloads: Vec<Download>,
         }
-        let parsed = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<Export>(&t).map_err(|e| e.to_string()));
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.notice = Some(format!("Import failed: {e}"));
+                return;
+            }
+        };
+        let text = text.trim_start_matches('\u{feff}');
+        // Anything that is not our JSON export is read as a plain list of addresses
+        if !text.trim_start().starts_with('{') {
+            let (added, skipped) = self.add_urls(urls_in_text(text), "Imported from text file", false);
+            self.notice = Some(format!("{added} download(s) imported, {skipped} already in the list."));
+            return;
+        }
+        let parsed = serde_json::from_str::<Export>(text).map_err(|e| e.to_string());
         let list = match parsed {
             Ok(e) => e.downloads,
             Err(e) => {
@@ -1721,11 +1838,12 @@ impl App {
     fn notice_dialog(&mut self, ctx: &egui::Context) {
         let Some(text) = &self.notice else { return };
         let mut ok = false;
-        egui::Window::new(tr("Iran Download Manager")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "notice", tr("Iran Download Manager"), 440.0, |ui| {
             ui.label(text);
             ui.add_space(6.0);
             ok = ui.button(tr("    OK    ")).clicked();
         });
+        ok |= closed;
         if ok {
             self.notice = None;
         }
@@ -1773,7 +1891,7 @@ impl App {
         let Some(r) = &mut self.rename_dlg else { return };
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new(tr("Move / Rename")).collapsible(false).resizable(false).constrain(true).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "rename", tr("Move / Rename"), 560.0, |ui| {
             egui::Grid::new("rename").num_columns(3).spacing([10.0, 8.0]).show(ui, |ui| {
                 ui.label(tr("File name"));
                 ui.add_sized([400.0, 22.0], egui::TextEdit::singleline(&mut r.name));
@@ -1797,6 +1915,7 @@ impl App {
                 cancel = ui.button(tr("Cancel")).clicked();
             });
         });
+        cancel |= closed;
         if cancel {
             self.rename_dlg = None;
         } else if apply {
@@ -1812,7 +1931,7 @@ impl App {
         let id = *id;
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new(tr("Refresh download address")).collapsible(false).resizable(false).constrain(true).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "refresh", tr("Refresh download address"), 560.0, |ui| {
             ui.label(tr("Paste the new address of this file. Already downloaded parts are kept."));
             ui.add_sized([520.0, 22.0], egui::TextEdit::singleline(url).hint_text(tr("https://")));
             ui.add_space(6.0);
@@ -1821,6 +1940,7 @@ impl App {
                 cancel = ui.button(tr("Cancel")).clicked();
             });
         });
+        cancel |= closed;
         if cancel {
             self.refresh_dlg = None;
         } else if apply {
@@ -1842,7 +1962,7 @@ impl App {
         let queues = self.settings.queues.clone();
         let mut ok = false;
         let mut skip = false;
-        egui::Window::new(tr("Add to queue")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "queue_pick", tr("Add to queue"), 340.0, |ui| {
             ui.label(format!("{} {}", ids.len(), tr("file(s) were added to a queue. Choose the queue:")));
             egui::ComboBox::from_id_salt("queue_pick").selected_text(queues.iter().find(|q| q.id == *target).map(|q| tr(&q.name)).unwrap_or_default()).show_ui(ui, |ui| {
                 for q in &queues {
@@ -1855,6 +1975,7 @@ impl App {
                 skip = ui.button(tr("Keep in the main queue")).clicked();
             });
         });
+        if closed { self.queue_pick = None; return; }
         if ok {
             let (ids, target) = self.queue_pick.take().unwrap();
             for id in ids {
@@ -1934,7 +2055,7 @@ impl App {
         };
         let d = h.d.lock().unwrap().clone();
         let mut open = true;
-        egui::Window::new(tr("Properties")).open(&mut open).collapsible(false).resizable(false).constrain(true).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "props", tr("Properties"), 560.0, |ui| {
             egui::Grid::new("props").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                 let row = |ui: &mut egui::Ui, k: &str, v: String| {
                     ui.label(RichText::new(k).strong());
@@ -1955,6 +2076,7 @@ impl App {
                 row(ui, "Description", d.description.clone());
             });
         });
+        if closed { open = false; }
         if !open {
             self.props = None;
         }
@@ -1972,7 +2094,7 @@ impl App {
         self.progress_windows(ctx);
         self.complete_dialogs(ctx);
         self.options_dialog(ctx);
-        self.scheduler_dialog(ctx);
+        self.queue_window_dialog(ctx);
         self.grabber_dialog(ctx);
         self.batch_grabber_dialog(ctx);
         self.small_dialogs(ctx);
@@ -1982,7 +2104,7 @@ impl App {
         let Some(url) = &mut self.add_url else { return };
         let mut ok = false;
         let mut cancel = false;
-        egui::Window::new(tr("Enter new address to download")).collapsible(false).resizable(false).constrain(true).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "add_url", tr("Enter new address to download"), 540.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr("Address:"));
                 let r = ui.add(egui::TextEdit::singleline(url).desired_width(420.0).hint_text(tr("https://")));
@@ -1996,6 +2118,7 @@ impl App {
                 cancel = ui.button(tr("Cancel")).clicked();
             });
         });
+        cancel |= closed;
         if ok && net::looks_like_url(url) {
             let u = url.clone();
             self.add_url = None;
@@ -2099,6 +2222,10 @@ impl App {
                     action = Some(false);
                 }
                 cancel = ui.button(tr("Cancel")).clicked();
+                // "Start Download" is the default button
+                if ok && !cancel && action.is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    action = Some(true);
+                }
             });
         };
         // Own OS window: movable and independent of the main window
@@ -2146,7 +2273,7 @@ impl App {
             let mut cancel = false;
             let d = h.d.lock().unwrap().clone();
             let pct = d.progress().map(|p| format!("{:.0}% ", p * 100.0)).unwrap_or_default();
-            egui::Window::new(format!("{pct}{}", d.file_name)).id(egui::Id::new(("progress", id))).open(&mut open).collapsible(true).resizable(false).constrain(true).default_width(480.0).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, ("progress", id), format!("{pct}{}", d.file_name), 500.0, |ui| {
                 ui.horizontal(|ui| {
                     let done_tab = self.progress_tab_done.contains(&id);
                     let limiter = self.progress_tab_limiter.contains(&id) && !done_tab;
@@ -2262,6 +2389,7 @@ impl App {
                     }
                 }
             });
+            if closed { open = false; }
             if toggle {
                 if d.is_running() { engine::stop(&h) } else { engine::start(&h) }
             }
@@ -2342,7 +2470,7 @@ impl App {
         let Some((s, tab)) = &mut self.options else { return };
         let mut result = None;
         let mut window_open = true;
-        egui::Window::new(tr("Options")).open(&mut window_open).collapsible(false).resizable(true).constrain(true).default_width(900.0).min_width(900.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "options", tr("Options"), 920.0, |ui| {
             egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| { ui.horizontal(|ui| {
                 ui.selectable_value(tab, OptionsTab::General, tr("General"));
                 ui.selectable_value(tab, OptionsTab::Connection, tr("Connection"));
@@ -2363,6 +2491,7 @@ impl App {
                     ui.label(RichText::new(tr("Copied links to known file types open the Download File Info dialog.")).small().weak());
                     ui.add_space(6.0);
                     ui.checkbox(&mut s.run_on_startup, tr("Run Iran Download Manager when Windows starts"));
+                    ui.checkbox(&mut s.confirm_before_delete, tr("Ask before deleting downloads"));
                     ui.horizontal(|ui| {
                         ui.label(tr("Language"));
                         egui::ComboBox::from_id_salt("language").selected_text(s.language.label()).show_ui(ui, |ui| {
@@ -2676,6 +2805,7 @@ impl App {
                 }
             });
         });
+        if closed { window_open = false; }
         if !window_open && result.is_none() {
             result = Some(false);
         }
@@ -2689,128 +2819,6 @@ impl App {
             }
             Some(false) => self.options = None,
             None => {}
-        }
-    }
-
-    fn scheduler_dialog(&mut self, ctx: &egui::Context) {
-        let Some((mut qid, mut files_tab)) = self.scheduler else { return };
-        let mut open = true;
-        let mut start = false;
-        let mut stop = false;
-        let mut file_action: Option<(u8, u64)> = None;
-        let queues = self.settings.queues.clone();
-        let members: Vec<(u64, String, String, String)> = self
-            .downloads
-            .iter()
-            .filter_map(|h| {
-                let d = h.d.lock().unwrap();
-                (d.in_queue && d.queue_id == qid).then(|| (d.id, d.file_name.clone(), d.size.map(widgets::fmt_size).unwrap_or_default(), status_text(&d)))
-            })
-            .collect();
-        let s = &mut self.settings;
-        let sel = &mut self.queue_sel;
-        egui::Window::new(tr("Scheduler")).open(&mut open).collapsible(false).resizable(false).constrain(true).default_width(680.0).show(ctx, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(170.0);
-                    ui.strong(tr("Queues"));
-                    for q in &queues {
-                        if ui.selectable_label(q.id == qid, tr(&q.name)).clicked() {
-                            qid = q.id;
-                        }
-                    }
-                });
-                ui.separator();
-                ui.vertical(|ui| {
-                    ui.set_min_width(460.0);
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut files_tab, false, tr("Scheduling"));
-                        ui.selectable_value(&mut files_tab, true, tr("Files in queue"));
-                    });
-                    ui.add_space(4.0);
-                    egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if !files_tab {
-                            let (se, sa, pe, pa) = s.schedule_mut(qid);
-                            ui.horizontal(|ui| {
-                                ui.checkbox(se, tr("Start download at"));
-                                ui.add(egui::TextEdit::singleline(&mut *sa).desired_width(60.0));
-                                if !valid_time(sa) {
-                                    ui.colored_label(Color32::RED, tr("use HH:MM"));
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.checkbox(pe, tr("Stop download at"));
-                                ui.add(egui::TextEdit::singleline(&mut *pa).desired_width(60.0));
-                                if !valid_time(pa) {
-                                    ui.colored_label(Color32::RED, tr("use HH:MM"));
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(tr("Files downloaded at the same time"));
-                                ui.add(egui::DragValue::new(&mut s.max_at_once).range(1..=20));
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                start = ui.button(tr("Start now")).clicked();
-                                stop = ui.button(tr("Stop")).clicked();
-                            });
-                        } else {
-                            egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
-                                egui::Grid::new("qfiles").striped(true).num_columns(3).spacing([14.0, 4.0]).show(ui, |ui| {
-                                    ui.strong(tr("File Name"));
-                                    ui.strong(tr("Size"));
-                                    ui.strong(tr("Status"));
-                                    ui.end_row();
-                                    for (id, name, size, status) in &members {
-                                        if ui.selectable_label(*sel == Some(*id), name).clicked() {
-                                            *sel = Some(*id);
-                                        }
-                                        ui.label(size);
-                                        ui.label(status);
-                                        ui.end_row();
-                                    }
-                                });
-                            });
-                            ui.add_space(6.0);
-                            let picked = sel.filter(|id| members.iter().any(|m| m.0 == *id));
-                            ui.horizontal(|ui| {
-                                if ui.add_enabled(picked.is_some(), egui::Button::new(tr("Move up"))).clicked() {
-                                    file_action = picked.map(|id| (0, id));
-                                }
-                                if ui.add_enabled(picked.is_some(), egui::Button::new(tr("Move down"))).clicked() {
-                                    file_action = picked.map(|id| (1, id));
-                                }
-                                if ui.add_enabled(picked.is_some(), egui::Button::new(tr("Remove from queue"))).clicked() {
-                                    file_action = picked.map(|id| (2, id));
-                                }
-                            });
-                        }
-                    });
-                });
-            });
-        });
-        if start {
-            self.start_queue_id(qid);
-        }
-        if stop {
-            self.stop_queue_id(qid);
-        }
-        if let Some((kind, id)) = file_action {
-            let in_q: Vec<usize> = (0..self.downloads.len()).filter(|i| { let d = self.downloads[*i].d.lock().unwrap(); d.in_queue && d.queue_id == qid }).collect();
-            let pos = in_q.iter().position(|i| self.downloads[*i].d.lock().unwrap().id == id);
-            match (kind, pos) {
-                (0, Some(p)) if p > 0 => self.downloads.swap(in_q[p], in_q[p - 1]),
-                (1, Some(p)) if p + 1 < in_q.len() => self.downloads.swap(in_q[p], in_q[p + 1]),
-                (2, Some(p)) => self.downloads[in_q[p]].d.lock().unwrap().in_queue = false,
-                _ => {}
-            }
-        }
-        if open {
-            self.scheduler = Some((qid, files_tab));
-        } else {
-            self.scheduler = None;
-            self.save_state();
         }
     }
 
@@ -2898,7 +2906,7 @@ impl App {
         }
         let mut open = true;
         let mut add: Option<bool> = None;
-        egui::Window::new(tr("Download from link")).open(&mut open).default_width(640.0).constrain(true).show(ctx, |ui| {
+        let closed = popup::dialog(ctx, "grabber", tr("Download from link"), 660.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr("Start page"));
                 ui.add(egui::TextEdit::singleline(&mut g.page).desired_width(420.0).hint_text(tr("https://")));
@@ -2959,6 +2967,7 @@ impl App {
                 });
             }
         });
+        if closed { open = false; }
         if let Some(now) = add {
             let g = self.grabber.as_ref().unwrap();
             let page = g.source_page.clone();
@@ -3042,23 +3051,30 @@ impl App {
     fn small_dialogs(&mut self, ctx: &egui::Context) {
         if let Some(id) = self.confirm_redownload {
             let mut answer = None;
-            egui::Window::new(tr("Confirm")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, "redownload", tr("Confirm"), 440.0, |ui| {
                 ui.label(tr("Delete the existing file and download it again from the beginning?"));
                 ui.horizontal(|ui| {
                     if ui.button(tr("  Yes  ")).clicked() { answer = Some(true); }
                     if ui.button(tr("  No  ")).clicked() { answer = Some(false); }
                 });
             });
+            if closed { answer = Some(false); }
             if let Some(confirmed) = answer {
                 self.confirm_redownload = None;
                 if confirmed { self.context_action(id, "Confirm redownload"); }
             }
         }
+        if !self.settings.confirm_before_delete {
+            if let Some((ids, _)) = self.confirm_delete.take() {
+                self.delete(&ids, self.settings.delete_files_without_asking);
+            }
+        }
         if let Some((ids, with_files)) = &mut self.confirm_delete {
             let mut answer = None;
-            egui::Window::new(tr("Confirm")).collapsible(false).resizable(false).constrain(true).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label(format!("Are you sure you want to delete {} selected download(s) from the list?", ids.len()));
-                ui.checkbox(with_files, "Also delete finished files from disk");
+            let closed = popup::dialog(ctx, "confirm", tr("Confirm"), 440.0, |ui| {
+                ui.label(format!("{} ({})", tr("Delete the selected downloads from the list?"), ids.len()));
+                ui.checkbox(with_files, tr("Also delete finished files from disk"));
+                ui.checkbox(&mut self.delete_remember, tr("Remember my choice and do not ask again"));
                 ui.horizontal(|ui| {
                     if ui.button(tr("  Yes  ")).clicked() {
                         answer = Some(true);
@@ -3067,34 +3083,48 @@ impl App {
                         answer = Some(false);
                     }
                 });
+                // Enter presses the default button, unless another button was just clicked
+                if answer.is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    answer = Some(true);
+                }
             });
+            if closed { answer = Some(false); }
             match answer {
                 Some(true) => {
                     let (ids, with_files) = self.confirm_delete.take().unwrap();
+                    if std::mem::take(&mut self.delete_remember) {
+                        self.settings.confirm_before_delete = false;
+                        self.settings.delete_files_without_asking = with_files;
+                    }
                     self.delete(&ids, with_files);
                 }
-                Some(false) => self.confirm_delete = None,
+                Some(false) => {
+                    self.confirm_delete = None;
+                    self.delete_remember = false;
+                }
                 None => {}
             }
         }
         if self.tell_friend {
             let mut open = true;
             let message = "I use Iran Download Manager to download files faster, with pause and resume. Give it a try!";
-            egui::Window::new(tr("Tell a Friend")).open(&mut open).collapsible(false).resizable(false).constrain(true).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, "tell", tr("Tell a Friend"), 440.0, |ui| {
                 ui.label(message);
                 if ui.button(tr("Copy message")).clicked() {
                     ui.ctx().copy_text(message.to_string());
                 }
             });
+            if closed { open = false; }
             self.tell_friend = open;
         }
         if self.about {
             let mut open = true;
-            egui::Window::new(tr("About")).open(&mut open).collapsible(false).resizable(false).constrain(true).show(ctx, |ui| {
+            let closed = popup::dialog(ctx, "about", tr("About"), 440.0, |ui| {
                 ui.heading(tr("Iran Download Manager"));
-                ui.label(tr("Version 0.1"));
+                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.label(tr("Splits each file into parts and downloads them at the same time, with pause and resume, categories, a queue, a scheduler and a speed limiter."));
             });
+            if closed { open = false; }
             self.about = open;
         }
     }
@@ -3241,5 +3271,16 @@ impl eframe::App for App {
         }
         std::thread::sleep(Duration::from_millis(300));
         self.save_state();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_in_text_reads_one_link_per_line_without_duplicates() {
+        let text = "https://c.com/a.mp4\r\n\r\nnot a link\r\nhttps://c.com/b.mp4\r\nhttps://c.com/a.mp4";
+        assert_eq!(urls_in_text(text), ["https://c.com/a.mp4", "https://c.com/b.mp4"]);
     }
 }

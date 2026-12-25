@@ -319,13 +319,7 @@ pub fn folder_icon(p: &egui::Painter, at: Pos2, color: Color32) {
 }
 
 /// One row of the category tree.
-pub fn tree_item(ui: &mut Ui, depth: usize, expandable: Option<bool>, color: Color32, label: &str, selected: bool, theme: Theme) -> (bool, bool) {
-    let (clicked, arrow, _) = tree_item_resp(ui, depth, expandable, color, label, selected, theme);
-    (clicked, arrow)
-}
-
-/// Same as `tree_item`, also returning the row response (for context menus).
-pub fn tree_item_resp(ui: &mut Ui, depth: usize, expandable: Option<bool>, color: Color32, label: &str, selected: bool, theme: Theme) -> (bool, bool, egui::Response) {
+pub fn tree_item(ui: &mut Ui, depth: usize, expandable: Option<bool>, color: Color32, label: &str, selected: bool, theme: Theme) -> (bool, bool, egui::Response) {
     let p = palette(theme);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
     let painter = ui.painter();
