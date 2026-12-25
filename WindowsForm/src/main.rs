@@ -1,12 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod batch_grabber;
+mod crawler;
 mod dash;
 mod engine;
 mod ftp;
 mod hls;
 mod i18n;
+mod link_list;
 mod model;
 mod net;
 mod secret;
@@ -21,6 +22,8 @@ fn main() -> eframe::Result<()> {
     }
     let args: Vec<String> = std::env::args().collect();
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
+    // set in the "run when Windows starts" entry
+    let start_hidden = args.iter().any(|a| a == "--minimized");
 
     let (server_tx, server_rx) = std::sync::mpsc::channel::<server::AddRequest>();
     if screenshot.is_none() {
@@ -43,5 +46,5 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("Iran Download Manager", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot, server_rx)))))
+    eframe::run_native("Iran Download Manager", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot, server_rx, start_hidden)))))
 }

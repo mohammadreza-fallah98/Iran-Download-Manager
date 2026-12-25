@@ -46,6 +46,10 @@ fn parse_url(url: &str) -> Result<Target, String> {
     if path.is_empty() || path.ends_with('/') {
         return Err("The FTP address does not point to a file".into());
     }
+    // a line break in the decoded address would be read by the server as a second command
+    if [&user, &pass, &path].iter().any(|text| text.chars().any(char::is_control)) {
+        return Err("The FTP address contains characters that are not allowed".into());
+    }
     Ok(Target { host: host.to_string(), port, user, pass, path })
 }
 
@@ -194,6 +198,8 @@ fn work(h: &Handle) -> Result<(), String> {
     }
     {
         let mut d = h.d.lock().unwrap();
+        d.status = Status::Downloading;
+        d.message = "Receiving data...".into();
         d.active_connections = 1;
         d.parts[0].info = "Receiving data...".into();
     }
@@ -221,6 +227,9 @@ fn work(h: &Handle) -> Result<(), String> {
     let _ = c.cmd("QUIT");
     let mut d = h.d.lock().unwrap();
     let p = &mut d.parts[0];
+    if p.end.is_some_and(|end| pos < end) {
+        return Err("The server closed the connection before the whole file arrived".into());
+    }
     if p.end.is_none() {
         p.end = Some(pos);
     }
@@ -239,6 +248,8 @@ mod tests {
         let t = parse_url("ftp://ftp.example.com/f.bin").unwrap();
         assert_eq!((t.user.as_str(), t.port), ("anonymous", 21));
         assert!(parse_url("ftp://host/dir/").is_err());
+        assert!(parse_url("ftp://host/a%0D%0ADELE%20x").is_err());
+        assert!(parse_url("ftp://a%0Ab:p@host/file").is_err());
         assert!(parse_url("http://host/a").is_err());
     }
 
@@ -316,6 +327,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("idm-ftp-{}", std::process::id()));
         let h = new_handle(Download {
             priority: DownloadPriority::Normal,
+            source: Source::Manual,
             id: 1, url: url.clone(), file_name: "file.bin".into(), save_dir: dir.clone(), category: Category::General, size: None, resumable: false,
             parts: vec![], status: Status::Stopped, last_try: String::new(), description: String::new(), connections: 1, speed_limit_kbps: None,
             in_queue: false, queue_id: 0, referer: String::new(), user_agent: String::new(), hls: None, temp_dir: None, server_date: None,

@@ -17,6 +17,8 @@ const RETRY_WAIT: Duration = Duration::from_secs(2);
 
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 pub static IGNORE_DATE_CHANGE_ON_RESUME: AtomicBool = AtomicBool::new(false);
+/// Bytes received by all downloads since the program started (used by the download limit).
+pub static TRANSFERRED: AtomicU64 = AtomicU64::new(0);
 
 fn new_owner() -> u64 {
     NEXT_OWNER.fetch_add(1, Ordering::Relaxed)
@@ -220,9 +222,18 @@ pub fn pick_next(d: &mut Download, idx: usize, owner: u64) -> Option<usize> {
 fn fetch_with_retries(h: &Handle, idx: usize, owner: u64) -> Result<bool, String> {
     let mut attempt = 0;
     loop {
+        let before = h.d.lock().unwrap().parts[idx].pos;
         match fetch_once(h, idx, owner) {
             Ok(v) => return Ok(v),
             Err(e) => {
+                // a connection that brought data before it dropped does not use up the retries
+                let progressed = {
+                    let d = h.d.lock().unwrap();
+                    d.resumable && d.parts[idx].pos > before
+                };
+                if progressed {
+                    attempt = 0;
+                }
                 attempt += 1;
                 if attempt > MAX_RETRIES || h.stop.load(Ordering::SeqCst) {
                     h.d.lock().unwrap().parts[idx].info = e.clone();
@@ -244,10 +255,15 @@ fn fetch_with_retries(h: &Handle, idx: usize, owner: u64) -> Result<bool, String
 fn fetch_once(h: &Handle, idx: usize, owner: u64) -> Result<bool, String> {
     let (url, pos, end, resumable, path): (String, u64, Option<u64>, bool, PathBuf) = {
         let mut d = h.d.lock().unwrap();
-        let p = &d.parts[idx];
-        if p.is_done() {
+        if d.parts[idx].is_done() {
             return Ok(true);
         }
+        // Without resume the server sends the file from its first byte again, so writing must restart there
+        if !d.resumable {
+            let start = d.parts[idx].start;
+            d.parts[idx].pos = start;
+        }
+        let p = &d.parts[idx];
         let v = (d.url.clone(), p.pos, p.end, d.resumable, d.temp_path());
         d.parts[idx].info = "Connecting...".into();
         v
@@ -265,6 +281,10 @@ fn fetch_once(h: &Handle, idx: usize, owner: u64) -> Result<bool, String> {
         return Err("The server does not support resume".into());
     }
     let mut file = OpenOptions::new().write(true).open(&path).map_err(|e| e.to_string())?;
+    if !resumable && end.is_none() {
+        // drop what an earlier, longer attempt left behind
+        file.set_len(0).map_err(|e| e.to_string())?;
+    }
     file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
     {
         let mut d = h.d.lock().unwrap();
@@ -324,6 +344,7 @@ pub static GLOBAL_LIMIT_KBPS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_LIMITER: std::sync::Mutex<Limiter> = std::sync::Mutex::new(Limiter { tokens: 0.0, last: None });
 
 pub fn throttle_global(bytes: usize) {
+    TRANSFERRED.fetch_add(bytes as u64, Ordering::Relaxed);
     let kbps = GLOBAL_LIMIT_KBPS.load(Ordering::Relaxed);
     if kbps == 0 {
         return;
@@ -339,7 +360,7 @@ pub fn throttle_global(bytes: usize) {
         if l.tokens < 0.0 { -l.tokens / rate } else { 0.0 }
     };
     if wait > 0.0 {
-        thread::sleep(Duration::from_secs_f64(wait.min(5.0)));
+        thread::sleep(Duration::from_secs_f64(wait.min(30.0)));
     }
 }
 
@@ -356,8 +377,10 @@ pub(crate) fn throttle(h: &Handle, bytes: usize) {
         l.tokens -= bytes as f64;
         if l.tokens < 0.0 { -l.tokens / rate } else { 0.0 }
     };
-    if wait > 0.0 {
-        thread::sleep(Duration::from_secs_f64(wait.min(5.0)));
+    // the whole debt is waited out (a big video segment can owe minutes), but Stop still works
+    let until = Instant::now() + Duration::from_secs_f64(wait.min(600.0));
+    while Instant::now() < until && !h.stop.load(Ordering::SeqCst) {
+        thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
     }
 }
 
@@ -426,6 +449,7 @@ mod tests {
     fn download_with(parts: Vec<Part>) -> Download {
         Download {
             priority: DownloadPriority::Normal,
+            source: Source::Manual,
             id: 1,
             url: String::new(),
             file_name: "f.bin".into(),
@@ -548,6 +572,7 @@ pub mod tests_support {
     pub fn blank(url: &str, dir: &std::path::Path) -> Download {
         Download {
             priority: DownloadPriority::Normal,
+            source: Source::Manual,
             id: 1,
             url: url.into(),
             file_name: crate::net::file_name_from_url(url),

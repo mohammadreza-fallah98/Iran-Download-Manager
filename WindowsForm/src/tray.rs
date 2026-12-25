@@ -39,6 +39,18 @@ pub fn wake() {
     win::wake_ui();
 }
 
+/// Shows the main window, from the tray or from behind other windows.
+pub fn show_main() {
+    #[cfg(windows)]
+    unsafe { win::request_show(); }
+}
+
+/// Takes the icon out of the tray; without this a dead icon stays until the mouse passes over it.
+pub fn remove_icon() {
+    #[cfg(windows)]
+    unsafe { win::remove_icon(); }
+}
+
 #[cfg(not(windows))]
 pub fn start(_ctx: egui::Context) -> TrayHandle {
     TrayHandle {}
@@ -171,6 +183,8 @@ mod win {
         fn AppendMenuW(menu: usize, flags: u32, id: usize, text: *const u16) -> i32;
         fn SetForegroundWindow(hwnd: usize) -> i32;
         fn FindWindowW(cls: *const u16, name: *const u16) -> usize;
+        fn FindWindowExW(parent: usize, child_after: usize, cls: *const u16, name: *const u16) -> usize;
+        fn IsIconic(hwnd: usize) -> i32;
         fn PostMessageW(hwnd: usize, msg: u32, wp: usize, lp: isize) -> i32;
         fn ShowWindow(hwnd: usize, cmd: i32) -> i32;
         fn GetWindowRect(hwnd: usize, rect: *mut RECT) -> i32;
@@ -211,6 +225,7 @@ mod win {
         fn CreateMutexW(attrs: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> usize;
         fn GetLastError() -> u32;
         fn GetCurrentThreadId() -> u32;
+        fn GetCurrentProcessId() -> u32;
     }
 
     // --- Global shared state ---
@@ -222,6 +237,37 @@ mod win {
 
     static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
     static TRAY_ICON: AtomicUsize = AtomicUsize::new(0);
+    static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+
+    /// The window of this program with this title; another program may use the same title
+    /// (an Explorer window of a folder named like the program, for example).
+    unsafe fn own_window(title: &str) -> usize {
+        let title = w(title);
+        let mut hwnd = 0usize;
+        loop {
+            hwnd = FindWindowExW(0, hwnd, std::ptr::null(), title.as_ptr());
+            if hwnd == 0 {
+                return 0;
+            }
+            let mut process = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut process);
+            if process == GetCurrentProcessId() {
+                return hwnd;
+            }
+        }
+    }
+
+    pub(super) unsafe fn remove_icon() {
+        let hwnd = TRAY_HWND.load(Ordering::Relaxed);
+        if hwnd == 0 {
+            return;
+        }
+        let mut nid = NOTIFYICONDATAW::zeroed();
+        nid.cb_size = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.h_wnd = hwnd;
+        nid.u_id = 1;
+        Shell_NotifyIconW(NIM_DELETE, &mut nid);
+    }
 
     // Hidden eframe windows get no update() calls, so restore the native window
     // directly from the tray thread instead of waiting for the flag to be polled.
@@ -234,12 +280,14 @@ mod win {
     pub(super) unsafe fn request_show() {
         if let Some(g) = TRAY_GLOBAL.get() {
             g.show_requested.store(true, Ordering::Relaxed);
-            let title = w("Iran Download Manager");
-            let main = FindWindowW(std::ptr::null(), title.as_ptr());
+            let main = own_window("Iran Download Manager");
             if main != 0 {
                 unhide_main(main);
                 ShowWindow(main, SW_SHOW);
-                ShowWindow(main, SW_RESTORE);
+                // restoring a maximised window would shrink it
+                if IsIconic(main) != 0 {
+                    ShowWindow(main, SW_RESTORE);
+                }
                 raise_hwnd(main);
             }
             g.ctx.request_repaint();
@@ -263,8 +311,7 @@ mod win {
     /// "Hides" the main window in the tray by moving it far off screen and taking it out of the
     /// taskbar. A truly hidden window would stop the UI loop, and then no dialog could be shown.
     pub(super) unsafe fn hide_main() {
-        let title = w("Iran Download Manager");
-        let main = FindWindowW(std::ptr::null(), title.as_ptr());
+        let main = own_window("Iran Download Manager");
         if main == 0 || MAIN_HIDDEN.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -292,8 +339,7 @@ mod win {
 
     /// Raises the window with this exact title (once, without keeping it on top).
     pub(super) unsafe fn raise_by_title(title: &str) {
-        let t = w(title);
-        let hwnd = FindWindowW(std::ptr::null(), t.as_ptr());
+        let hwnd = own_window(title);
         if hwnd != 0 {
             ShowWindow(hwnd, SW_SHOW);
             raise_hwnd(hwnd);
@@ -452,6 +498,7 @@ mod win {
                 0, 0, hinstance, std::ptr::null_mut(),
             );
 
+            TRAY_HWND.store(hwnd, Ordering::Relaxed);
             TRAY_ICON.store(create_hicon(), Ordering::Relaxed);
             TASKBAR_CREATED.store(RegisterWindowMessageW(w("TaskbarCreated").as_ptr()), Ordering::Relaxed);
             // Explorer may not be ready at login: retry for a while
@@ -507,12 +554,17 @@ mod win {
         });
         std::thread::spawn(tray_thread);
 
-        // When the window is hidden, update() doesn't run, so watch exit_requested here
+        // "Exit" of the tray menu is handled by the window, which saves the list on the way out.
+        // Only when it does not answer is the process ended from here.
         let exit_mon = exit_requested.clone();
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 if exit_mon.load(Ordering::Relaxed) {
+                    wake_ui();
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    // SAFETY: only removes the tray icon of this process
+                    unsafe { remove_icon(); }
                     std::process::exit(0);
                 }
             }

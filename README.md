@@ -35,7 +35,9 @@
 | 🚦 **محدودیت‌ها** | سقف سرعت هر دانلود و کل برنامه، سهمیه‌ی مگابایت در ساعت، اتصال ویژه‌ی هر سرور |
 | 🪟 **پنجره‌های مستقل** | پنجره‌ی اطلاعات فایل و پایان دانلود جدا از پنجره‌ی اصلی؛ برنامه در سینی می‌ماند |
 | 🖱️ **انتخاب چندتایی** | کشیدن ماوس، Shift+کلیک، Ctrl+A و حذف گروهی با Delete |
-| 📋 **کلیپ‌بورد و Grabber** | شناسایی خودکار لینک‌ها، استخراج لینک از صفحه، افزودن گروهی |
+| 🕸️ **گرابر سایت** | دانلود فایل‌های یک سایت کامل با یک لینک، با انتخاب فرمت و عمق |
+| 📑 **گرابر فهرست لینک** | لینک‌ها از فایل متنی یا اکسل؛ فایل‌های هر صفحه دانلود می‌شوند |
+| 📋 **کلیپ‌بورد و دانلود گروهی** | شناسایی خودکار لینک‌ها، چند لینک با هم، فایل‌های شماره‌دار `[001-120]` |
 | 🛡️ **آنتی‌ویروس و اقدام پایانی** | اجرای برنامه‌ی امنیتی روی فایل تمام‌شده؛ خاموش‌کردن، Sleep یا قطع اینترنت بعد از اتمام |
 | 🌙 **فارسی و انگلیسی** | رابط دوزبانه با تم تیره و روشن |
 | 📁 **پوشه‌ی هر دسته** | مرتب‌سازی خودکار در Compressed، Documents، Music، Programs، Video |
@@ -54,7 +56,9 @@
 | 🚦 **Limits** | Per-download and global speed limit, MB-per-hours quota, per-server connection limits |
 | 🪟 **Separate windows** | File info and download-complete windows are independent; the app stays in the tray |
 | 🖱️ **Multi-select** | Mouse drag, Shift+click, Ctrl+A and bulk delete with Delete |
-| 📋 **Clipboard & Grabber** | Detects copied links, extracts links from a page, batch add |
+| 🕸️ **Site grabber** | Every file of a website from one link, by file type and link depth |
+| 📑 **Link list grabber** | Links from a text or Excel file; downloads the files of every page |
+| 📋 **Clipboard & batch** | Detects copied links, several links at once, numbered files `[001-120]` |
 | 🛡️ **Antivirus & finish actions** | Run a scanner on finished files; shut down, sleep or disconnect when done |
 | 🌙 **Persian & English** | Bilingual interface with dark and light themes |
 | 📁 **Category folders** | Auto-sorts into Compressed, Documents, Music, Programs, Video |

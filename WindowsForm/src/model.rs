@@ -115,6 +115,9 @@ pub struct Download {
     pub id: u64,
     #[serde(default)]
     pub priority: DownloadPriority,
+    /// Where the download came from; each grabber has its own view.
+    #[serde(default)]
+    pub source: Source,
     pub url: String,
     pub file_name: String,
     pub save_dir: PathBuf,
@@ -158,6 +161,16 @@ pub enum DownloadPriority {
     #[default]
     Normal,
     High,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Source {
+    #[default]
+    Manual,
+    /// Found by the site grabber.
+    Site,
+    /// Found by the link list grabber.
+    LinkList,
 }
 
 impl Download {
@@ -242,6 +255,7 @@ impl Default for Theme {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct Settings {
     pub base_dir: PathBuf,
     pub connections: u32,
@@ -329,7 +343,17 @@ pub struct Settings {
     /// Only files with these extensions are scanned; empty means every file.
     #[serde(default = "default_scan_extensions")]
     pub antivirus_extensions: String,
+    /// File types last ticked in the grabber windows (space separated).
+    #[serde(default = "crate::crawler::default_types")]
+    pub grabber_types: String,
+    /// Start a failed download again after a while.
+    #[serde(default = "default_true")]
+    pub auto_retry: bool,
+    #[serde(default = "default_auto_retries")]
+    pub auto_retries: u32,
 }
+
+fn default_auto_retries() -> u32 { 5 }
 
 pub fn default_scan_extensions() -> String {
     "exe msi zip rar 7z iso apk scr bat cmd js vbs ps1 doc docx xls xlsx pdf".into()
@@ -623,6 +647,9 @@ impl Default for Settings {
             queue_panel_on_batch: true,
             antivirus_enabled: false,
             antivirus_extensions: default_scan_extensions(),
+            grabber_types: crate::crawler::default_types(),
+            auto_retry: true,
+            auto_retries: default_auto_retries(),
         }
     }
 }
@@ -672,6 +699,18 @@ impl Settings {
         let id = self.queues.iter().map(|q| q.id).max().map_or(MAIN_QUEUE_ID, |m| m + 1);
         self.queues.push(QueueDef { id, name: name.trim().to_string(), schedule: QueueSchedule::default() });
         id
+    }
+
+    /// Cleans the folder fields after they were typed by hand: an empty one must not mean "here".
+    pub fn tidy_folders(&mut self, previous_base: &std::path::Path) {
+        let base = self.base_dir.to_string_lossy().trim().to_string();
+        self.base_dir = if base.is_empty() { previous_base.to_path_buf() } else { PathBuf::from(base) };
+        self.category_dirs.retain(|_, dir| !dir.to_string_lossy().trim().is_empty());
+        for dir in self.category_dirs.values_mut() {
+            let clean = dir.to_string_lossy().trim().to_string();
+            *dir = PathBuf::from(clean);
+        }
+        self.temp_dir = self.temp_dir.trim().to_string();
     }
 
     /// Fills in passwords after loading (they are stored encrypted).
@@ -732,6 +771,33 @@ pub struct SavedState {
     pub next_id: u64,
 }
 
+impl SavedState {
+    /// Reads a saved file as far as it can. The second value counts the pieces that had to be
+    /// skipped, so the caller can keep a copy of the file before it is overwritten.
+    pub fn load(text: &str) -> (SavedState, usize) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return (SavedState::default(), 1) };
+        let mut problems = 0;
+        let settings = match value.get("settings").map(Settings::deserialize) {
+            Some(Ok(settings)) => settings,
+            Some(Err(_)) => {
+                problems += 1;
+                Settings::default()
+            }
+            None => Settings::default(),
+        };
+        let mut downloads: Vec<Download> = Vec::new();
+        for item in value.get("downloads").and_then(|v| v.as_array()).into_iter().flatten() {
+            match Download::deserialize(item) {
+                Ok(download) => downloads.push(download),
+                Err(_) => problems += 1,
+            }
+        }
+        let used = downloads.iter().map(|d| d.id + 1).max().unwrap_or(0);
+        let next_id = value.get("next_id").and_then(|v| v.as_u64()).unwrap_or(0).max(used);
+        (SavedState { settings, downloads, next_id }, problems)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,7 +815,7 @@ mod tests {
 
     #[test]
     fn temp_path_uses_temp_dir_with_id_prefix_when_set() {
-        let mut d = Download { priority: DownloadPriority::Normal, id: 7, url: String::new(), file_name: "a.zip".into(), save_dir: PathBuf::from("D:/dl"), category: Category::General, size: None, resumable: false, parts: vec![], status: Status::Stopped, last_try: String::new(), description: String::new(), connections: 1, speed_limit_kbps: None, in_queue: false, queue_id: 0, referer: String::new(), user_agent: String::new(), hls: None, temp_dir: None, server_date: None, message: String::new(), last_speed: 0.0, speed: 0.0, active_connections: 0 };
+        let mut d = Download { priority: DownloadPriority::Normal, source: Source::Manual, id: 7, url: String::new(), file_name: "a.zip".into(), save_dir: PathBuf::from("D:/dl"), category: Category::General, size: None, resumable: false, parts: vec![], status: Status::Stopped, last_try: String::new(), description: String::new(), connections: 1, speed_limit_kbps: None, in_queue: false, queue_id: 0, referer: String::new(), user_agent: String::new(), hls: None, temp_dir: None, server_date: None, message: String::new(), last_speed: 0.0, speed: 0.0, active_connections: 0 };
         assert_eq!(d.temp_path(), PathBuf::from("D:/dl").join("a.zip.part"));
         d.temp_dir = Some(PathBuf::from("T:/tmp"));
         assert_eq!(d.temp_path(), PathBuf::from("T:/tmp").join("7-a.zip.part"));
@@ -791,6 +857,35 @@ mod tests {
         s.repeat_enabled = true;
         assert!(s.should_start("05:00", 1, Some(120)));
         assert!(!s.should_start("05:00", 1, Some(119)));
+    }
+
+    #[test]
+    fn load_keeps_the_good_entries_of_a_partly_broken_file() {
+        let (state, problems) = SavedState::load(r#"{"settings":{},"downloads":[{"bad":true}],"next_id":3}"#);
+        assert_eq!(problems, 1);
+        assert!(state.downloads.is_empty());
+        assert_eq!(state.next_id, 3);
+        assert_eq!(state.settings.connections, DEFAULT_CONNECTIONS);
+    }
+
+    #[test]
+    fn load_reports_a_damaged_file_and_reads_its_own_output() {
+        assert_eq!(SavedState::load("{oops").1, 1);
+        let text = serde_json::to_string(&SavedState { next_id: 9, ..Default::default() }).unwrap();
+        let (state, problems) = SavedState::load(&text);
+        assert_eq!((problems, state.next_id), (0, 9));
+    }
+
+    #[test]
+    fn tidy_folders_drops_empty_entries_and_keeps_the_previous_main_folder() {
+        let mut s = Settings::default();
+        s.base_dir = PathBuf::from("   ");
+        s.category_dirs.insert("Video".into(), PathBuf::new());
+        s.category_dirs.insert("Music".into(), PathBuf::from("D:/My Music "));
+        s.tidy_folders(std::path::Path::new("D:/old"));
+        assert_eq!(s.base_dir, PathBuf::from("D:/old"));
+        assert!(!s.category_dirs.contains_key("Video"));
+        assert_eq!(s.category_dirs["Music"], PathBuf::from("D:/My Music"));
     }
 
     #[test]

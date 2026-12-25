@@ -57,13 +57,46 @@ fn base64(data: &[u8]) -> String {
 
 /// Basic `Authorization` header value when a saved login matches this URL (by prefix or by host).
 pub fn auth_header(url: &str) -> Option<String> {
-    let host = host_of(url);
     let list = CREDENTIALS.read().unwrap();
-    let c = list.iter().find(|c| {
-        let p = c.pattern.trim();
-        !p.is_empty() && !c.user.is_empty() && (url.starts_with(p) || host_matches(&host_of(p), &host))
-    })?;
+    let c = list.iter().find(|c| !c.user.is_empty() && credential_matches(&c.pattern, url))?;
     Some(format!("Basic {}", base64(format!("{}:{}", c.user, c.pass).as_bytes())))
+}
+
+/// (host, port, path) of what follows `scheme://`.
+fn address_parts(rest: &str) -> (String, &str, &str) {
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let (host, port) = authority.rsplit_once(':').filter(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())).unwrap_or((authority, ""));
+    let path = tail.split(['?', '#']).next().unwrap_or("");
+    (host.to_ascii_lowercase(), port, path)
+}
+
+/// True when a saved login pattern (`host`, `*.domain` or `http://host/folder`) covers this address.
+/// The host must match as a whole, so a password never goes to a look-alike server.
+fn credential_matches(pattern: &str, url: &str) -> bool {
+    let pattern = pattern.trim();
+    let (pattern_scheme, pattern_rest) = match pattern.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, pattern),
+    };
+    let Some((scheme, rest)) = url.split_once("://") else { return false };
+    let secure = scheme.eq_ignore_ascii_case("https");
+    // a login saved for a secure address is not sent over a plain connection
+    if pattern_scheme.is_some_and(|s| s.eq_ignore_ascii_case("https")) && !secure {
+        return false;
+    }
+    let (wanted_host, wanted_port, wanted_path) = address_parts(pattern_rest);
+    let (host, port, path) = address_parts(rest);
+    if wanted_host.is_empty() || !host_matches(&wanted_host, &host) {
+        return false;
+    }
+    let effective_port = if !port.is_empty() { port } else if secure { "443" } else { "80" };
+    if !wanted_port.is_empty() && wanted_port != effective_port {
+        return false;
+    }
+    let folder = wanted_path.trim_end_matches('/');
+    folder.is_empty() || path == folder || path.starts_with(&format!("{folder}/"))
 }
 
 /// A GET request with the saved login (if any) already attached.
@@ -331,8 +364,35 @@ pub fn file_name_from_url(url: &str) -> String {
 
 pub fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() { "download".to_string() } else { trimmed.to_string() }
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    if trimmed.is_empty() {
+        return "download".to_string();
+    }
+    let short = shorten_name(trimmed, MAX_NAME_CHARS);
+    // Windows refuses device names, with or without an extension
+    let stem = short.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered_device = stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| c.is_ascii_digit());
+    if numbered_device || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        format!("_{short}")
+    } else {
+        short
+    }
+}
+
+/// Room is left for the folder, a numbered suffix and `.part`.
+const MAX_NAME_CHARS: usize = 180;
+
+/// Cuts a long name but keeps its extension.
+fn shorten_name(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if ext.chars().count() <= 16 => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let keep = max.saturating_sub(ext.chars().count());
+    format!("{}{ext}", stem.chars().take(keep).collect::<String>())
 }
 
 pub fn percent_decode(s: &str) -> String {
@@ -348,7 +408,8 @@ pub fn percent_decode(s: &str) -> String {
                 continue;
             }
         }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        // a '+' in a path or file name is a plain plus; only HTML form data uses it for a space
+        out.push(bytes[i]);
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -378,44 +439,114 @@ pub fn looks_like_url(text: &str) -> bool {
     (t.starts_with("http://") || t.starts_with("https://") || t.starts_with("ftp://")) && !t.contains(char::is_whitespace) && t.len() > 10
 }
 
-/// Downloads one page and resolves its link and media attributes.
-pub fn grab_links(page_url: &str) -> Result<Vec<String>, String> {
-    grab_selected_links(page_url, "[href], [src]")
+/// One address found on a page; `follow` marks links a person could open as another page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub url: String,
+    pub follow: bool,
 }
 
-fn grab_selected_links(page_url: &str, selector: &str) -> Result<Vec<String>, String> {
+/// What an address turned out to be.
+pub enum Page {
+    Html { url: String, links: Vec<Link> },
+    /// Not a web page; `name` is the file name the server suggests.
+    File { name: String },
+}
+
+/// The usual extension for a content type, for addresses whose file name has none.
+fn extension_for(content_type: &str) -> Option<&'static str> {
+    Some(match content_type {
+        "application/pdf" => "pdf",
+        "application/zip" | "application/x-zip-compressed" => "zip",
+        "application/x-rar-compressed" | "application/vnd.rar" => "rar",
+        "application/x-7z-compressed" => "7z",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.android.package-archive" => "apk",
+        "application/x-msdownload" => "exe",
+        "video/mp4" => "mp4",
+        "video/x-matroska" => "mkv",
+        "video/webm" => "webm",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" => "m4a",
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => return None,
+    })
+}
+
+/// Opens an address: a web page gives its links, anything else only its file name (the body is not read).
+pub fn fetch_page(page_url: &str) -> Result<Page, String> {
     let resp = get(page_url).call().map_err(describe_error)?;
     let base = resp.get_url().to_string();
+    let kind = resp.content_type().to_ascii_lowercase();
+    let disposition = resp.header("Content-Disposition").map(str::to_string);
+    let attached = disposition.as_deref().is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("attachment"));
+    let is_page = !attached && (kind.contains("html") || resp.header("Content-Type").is_none());
+    if !is_page {
+        let mut name = disposition.as_deref().and_then(file_name_from_disposition).unwrap_or_else(|| file_name_from_url(&base));
+        if !name.contains('.') {
+            if let Some(ext) = extension_for(&kind) {
+                name = format!("{name}.{ext}");
+            }
+        }
+        return Ok(Page::File { name: sanitize_file_name(&name) });
+    }
     let mut body = Vec::new();
     resp.into_reader().take(MAX_PAGE_BYTES + 1).read_to_end(&mut body).map_err(|e| e.to_string())?;
     if body.len() as u64 > MAX_PAGE_BYTES {
         return Err("The page exceeds the 8 MB size limit.".into());
     }
-    Ok(extract_links(&base, &String::from_utf8_lossy(&body), selector))
+    let links = extract_links(&base, &String::from_utf8_lossy(&body));
+    Ok(Page::Html { url: base, links })
 }
 
-fn extract_links(page_url: &str, body: &str, selector: &str) -> Vec<String> {
+fn extract_links(page_url: &str, body: &str) -> Vec<Link> {
     let document = scraper::Html::parse_document(body);
     let base_selector = scraper::Selector::parse("base[href]").unwrap();
     let base = document.select(&base_selector).next()
         .and_then(|el| el.value().attr("href"))
         .map(|href| join_url(page_url, href))
         .unwrap_or_else(|| page_url.to_string());
-    let selector = scraper::Selector::parse(selector).unwrap();
-    let mut seen = std::collections::HashSet::new();
-    let mut links = Vec::new();
-    for element in document.select(&selector) {
-        if element.value().name() == "base" { continue; }
-        for attr in ["href", "src"] {
-            let Some(value) = element.value().attr(attr).map(str::trim) else { continue };
+    let every = scraper::Selector::parse("*").unwrap();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut links: Vec<Link> = Vec::new();
+    for element in document.select(&every) {
+        let element = element.value();
+        let tag = element.name();
+        if tag == "base" { continue; }
+        let mut values: Vec<(&str, bool)> = Vec::new();
+        // lazy loading pages keep the real address in data-* attributes
+        for attr in ["href", "src", "data-src", "data-href", "data-url", "data-lazy-src", "data-original", "poster"] {
+            if let Some(value) = element.attr(attr) {
+                let follow = (attr == "href" && matches!(tag, "a" | "area")) || (attr == "src" && matches!(tag, "iframe" | "frame"));
+                values.push((value, follow));
+            }
+        }
+        if let Some(set) = element.attr("srcset") {
+            values.extend(set.split(',').filter_map(|c| c.split_whitespace().next()).map(|v| (v, false)));
+        }
+        if tag == "meta" && element.attr("property").or_else(|| element.attr("name")).is_some_and(|p| matches!(p, "og:video" | "og:video:url" | "og:audio" | "og:image" | "twitter:player:stream")) {
+            if let Some(value) = element.attr("content") {
+                values.push((value, false));
+            }
+        }
+        for (value, follow) in values {
+            let value = value.trim();
             if value.is_empty() || value.starts_with('#') { continue; }
-            let full = join_url(&base, value);
-            if let Ok(url) = url::Url::parse(&full) {
-                if matches!(url.scheme(), "http" | "https" | "ftp") {
-                    let mut url = url;
-                    url.set_fragment(None);
-                    let full = url.to_string();
-                    if seen.insert(full.clone()) { links.push(full); }
+            let Ok(mut url) = url::Url::parse(&join_url(&base, value)) else { continue };
+            if !matches!(url.scheme(), "http" | "https" | "ftp") { continue; }
+            url.set_fragment(None);
+            let url = url.to_string();
+            match index.get(&url) {
+                Some(&at) => links[at].follow |= follow,
+                None => {
+                    index.insert(url.clone(), links.len());
+                    links.push(Link { url, follow });
                 }
             }
         }
@@ -437,9 +568,33 @@ mod tests {
         let html = r#"<base href="/files/"><a HREF = "../a.zip?x=1&amp;y=2#one">A</a>
             <a href='/a.zip?x=1&amp;y=2#two'>duplicate</a><video src="clip.mp4"></video>
             <a href="javascript:alert(1)">bad</a><img src="//cdn.example/p.png">"#;
-        assert_eq!(extract_links("https://example.com/dir/page", html, "[href], [src]"), vec![
-            "https://example.com/a.zip?x=1&y=2", "https://example.com/files/clip.mp4", "https://cdn.example/p.png",
+        let found: Vec<(String, bool)> = extract_links("https://example.com/dir/page", html).into_iter().map(|l| (l.url, l.follow)).collect();
+        assert_eq!(found, vec![
+            ("https://example.com/a.zip?x=1&y=2".to_string(), true),
+            ("https://example.com/files/clip.mp4".to_string(), false),
+            ("https://cdn.example/p.png".to_string(), false),
         ]);
+    }
+
+    #[test]
+    fn extract_links_reads_lazy_and_media_attributes() {
+        let html = r#"<img data-src="/l.jpg" srcset="/s1.jpg 1x, /s2.jpg 2x"><meta property="og:video" content="/v.mp4"><iframe src="/frame"></iframe>"#;
+        let found: Vec<String> = extract_links("https://example.com/", html).into_iter().map(|l| l.url).collect();
+        for path in ["l.jpg", "s1.jpg", "s2.jpg", "v.mp4", "frame"] {
+            assert!(found.contains(&format!("https://example.com/{path}")), "missing {path}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn saved_logins_go_only_to_the_same_host() {
+        assert!(credential_matches("http://192.168.10.21", "http://192.168.10.21/files/a.zip"));
+        assert!(!credential_matches("http://192.168.10.21", "http://192.168.10.210/a.zip"));
+        assert!(!credential_matches("example.com", "http://example.com.evil.test/a.zip"));
+        assert!(credential_matches("*.example.com", "https://cdn.example.com/a.zip"));
+        assert!(!credential_matches("https://example.com", "http://example.com/a.zip"));
+        assert!(credential_matches("example.com/files/", "https://example.com/files/a.zip"));
+        assert!(!credential_matches("example.com/files", "https://example.com/filesystem/a.zip"));
+        assert!(!credential_matches("http://example.com:8080", "http://example.com/a.zip"));
     }
 
     #[test]
@@ -452,11 +607,12 @@ mod tests {
             let mut request = [0; 2048];
             let _ = stream.read(&mut request);
             let body = "<a href='../file.zip'>file</a>";
+            // no Content-Type: treated as a web page
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
         });
-        let links = grab_links(&format!("http://{address}/dir/page")).unwrap();
+        let Ok(Page::Html { links, .. }) = fetch_page(&format!("http://{address}/dir/page")) else { panic!("expected a page") };
         server.join().unwrap();
-        assert_eq!(links, vec![format!("http://{address}/file.zip")]);
+        assert_eq!(links, vec![Link { url: format!("http://{address}/file.zip"), follow: true }]);
     }
 
     #[test]
@@ -586,5 +742,13 @@ Connection: close
     fn sanitize_file_name_replaces_reserved_characters() {
         assert_eq!(sanitize_file_name("a:b?.zip"), "a_b_.zip");
         assert_eq!(sanitize_file_name("..."), "download");
+        assert_eq!(sanitize_file_name("name . "), "name");
+        assert_eq!(sanitize_file_name("con.txt"), "_con.txt");
+        assert_eq!(sanitize_file_name("COM1"), "_COM1");
+        assert_eq!(sanitize_file_name("console.log"), "console.log");
+        let long = sanitize_file_name(&format!("{}.zip", "x".repeat(400)));
+        assert_eq!(long.chars().count(), 180);
+        assert!(long.ends_with(".zip"));
+        assert_eq!(percent_decode("C++%20guide.pdf"), "C++ guide.pdf");
     }
 }

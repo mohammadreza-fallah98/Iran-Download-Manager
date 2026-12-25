@@ -66,6 +66,7 @@ impl App {
             let max = self.max_at_once_of(qid);
             let retries = self.queue_def(qid).map_or(0, |q| if q.schedule.retry_enabled { q.schedule.retries } else { 0 });
             let mut running = 0;
+            let mut paused = false;
             let mut waiting: Vec<Handle> = Vec::new();
             for h in &self.downloads {
                 let d = h.d.lock().unwrap();
@@ -74,6 +75,8 @@ impl App {
                 }
                 if d.is_running() {
                     running += 1;
+                } else if d.status == Status::Stopped && self.held.contains(&d.id) {
+                    paused = true;
                 } else if d.status == Status::Stopped || (d.status == Status::Error && self.retry_counts.get(&d.id).copied().unwrap_or(0) < retries) {
                     waiting.push(h.clone());
                 }
@@ -81,8 +84,8 @@ impl App {
             waiting.sort_by_key(|h| std::cmp::Reverse(h.d.lock().unwrap().priority));
             if running == 0 && waiting.is_empty() {
                 self.queues_running.remove(&qid);
-                // A queue that had nothing to download must not shut the computer down
-                if self.queues_worked.remove(&qid) {
+                // A queue that had nothing to download, or was paused, must not shut the computer down
+                if self.queues_worked.remove(&qid) && !paused {
                     self.queue_finished(qid);
                 }
                 continue;

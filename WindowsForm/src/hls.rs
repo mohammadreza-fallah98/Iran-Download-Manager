@@ -280,6 +280,19 @@ pub fn decrypt_cbc(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Result<Vec<u8>
 // ── Download ─────────────────────────────────────────────────────────────────
 
 pub(crate) fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let data = get_bytes(url, limit)?;
+    crate::engine::throttle_global(data.len());
+    Ok(data)
+}
+
+/// Like `fetch`, but the download's own speed limit applies too.
+pub(crate) fn fetch_for(h: &Handle, url: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let data = get_bytes(url, limit)?;
+    crate::engine::throttle(h, data.len());
+    Ok(data)
+}
+
+fn get_bytes(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     let mut last = String::new();
     for attempt in 0..SEGMENT_RETRIES {
         if attempt > 0 {
@@ -289,10 +302,7 @@ pub(crate) fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
             Ok(resp) => {
                 let mut buf = Vec::new();
                 match resp.into_reader().take(limit).read_to_end(&mut buf) {
-                    Ok(_) => {
-                        crate::engine::throttle_global(buf.len());
-                        return Ok(buf);
-                    }
+                    Ok(_) => return Ok(buf),
                     Err(e) => last = e.to_string(),
                 }
             }
@@ -331,7 +341,15 @@ fn work(h: &Handle) -> Result<(), String> {
         (d.url.clone(), d.temp_path(), d.save_dir.clone())
     };
     let media = load_media(&url)?;
+    {
+        let mut d = h.d.lock().unwrap();
+        d.status = Status::Downloading;
+        d.message = "Receiving data...".into();
+    }
     fs::create_dir_all(&dir).map_err(|e| format!("Cannot create folder: {e}"))?;
+    if let Some(parent) = temp.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create folder: {e}"))?;
+    }
 
     // Resume only when the file on disk matches what was recorded
     let resume_done = {
@@ -352,7 +370,7 @@ fn work(h: &Handle) -> Result<(), String> {
     };
     if resume_done == 0 {
         if let Some(init) = &media.init {
-            let data = fetch(init, MAX_SEGMENT_BYTES)?;
+            let data = fetch_for(h, init, MAX_SEGMENT_BYTES)?;
             file.write_all(&data).map_err(|e| e.to_string())?;
             h.d.lock().unwrap().hls.as_mut().unwrap().bytes += data.len() as u64;
         }
@@ -382,7 +400,7 @@ fn work(h: &Handle) -> Result<(), String> {
                 .map(|seg| {
                     let keys = &keys;
                     scope.spawn(move || {
-                        let data = fetch(&seg.url, MAX_SEGMENT_BYTES)?;
+                        let data = fetch_for(h, &seg.url, MAX_SEGMENT_BYTES)?;
                         match &seg.key {
                             Some(k) => {
                                 let iv = k.iv.unwrap_or_else(|| {

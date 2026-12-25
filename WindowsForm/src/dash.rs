@@ -1,6 +1,6 @@
 //! MPEG-DASH (`.mpd`) downloads: reads the manifest, downloads the best video and audio
 //! tracks and merges them into one fragmented MP4 (no ffmpeg needed).
-use crate::hls::{fetch, finish};
+use crate::hls::{fetch, fetch_for, finish};
 use crate::model::*;
 use crate::net;
 use std::collections::HashMap;
@@ -516,13 +516,14 @@ fn download_track(h: &Handle, t: &Track, path: &Path) -> Result<bool, String> {
             }
             file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             bump(h, n as u64);
+            crate::engine::throttle(h, n);
         }
         file.flush().map_err(|e| e.to_string())?;
         h.d.lock().unwrap().hls.as_mut().unwrap().done += 1;
         return Ok(true);
     }
     if let Some(init) = &t.init {
-        let data = fetch(init, MAX_SEGMENT_BYTES)?;
+        let data = fetch_for(h, init, MAX_SEGMENT_BYTES)?;
         file.write_all(&data).map_err(|e| e.to_string())?;
         bump(h, data.len() as u64);
     }
@@ -532,7 +533,7 @@ fn download_track(h: &Handle, t: &Track, path: &Path) -> Result<bool, String> {
         }
         h.d.lock().unwrap().active_connections = batch.len() as u32;
         let results: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
-            let jobs: Vec<_> = batch.iter().map(|u| scope.spawn(move || fetch(u, MAX_SEGMENT_BYTES))).collect();
+            let jobs: Vec<_> = batch.iter().map(|u| scope.spawn(move || fetch_for(h, u, MAX_SEGMENT_BYTES))).collect();
             jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("A download thread failed".into()))).collect()
         });
         for r in results {
@@ -574,6 +575,8 @@ fn work(h: &Handle) -> Result<(), String> {
         let mut d = h.d.lock().unwrap();
         d.hls = Some(HlsState { total: units(&video) + units(&audio), done: 0, bytes: 0, fragmented: true });
         d.resumable = false;
+        d.status = Status::Downloading;
+        d.message = "Receiving data...".into();
     }
     let part = |ext: &str| PathBuf::from(format!("{}.{ext}", temp.display()));
     let (vpath, apath) = (part("v"), part("a"));

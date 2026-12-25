@@ -8,18 +8,21 @@ use crate::tray::TrayHandle;
 use crate::widgets::{self, Icon};
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
+mod grabber;
 mod popup;
 mod queue_window;
+use grabber::{Grabber, GrabberMode};
 use queue_window::QueueWindow;
 
 const SCREENSHOT_FRAME: u32 = 120;
 const SAVE_EVERY: Duration = Duration::from_secs(3);
 const CLIPBOARD_EVERY: Duration = Duration::from_secs(1);
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq)]
 enum View {
@@ -27,6 +30,8 @@ enum View {
     Unfinished(Option<Category>),
     Finished(Option<Category>),
     Queue(u32),
+    /// Files found by the grabbers; `None` shows both.
+    Grabber(Option<Source>),
 }
 
 struct FileInfo {
@@ -40,35 +45,9 @@ struct FileInfo {
     waiting: Option<Receiver<Result<ProbeInfo, String>>>,
     error: Option<String>,
     duplicate: bool,
-}
-
-struct Grabber {
-    page: String,
-    source_page: String,
-    types: String,
-    links: Vec<(bool, String)>,
-    waiting: Option<Receiver<Result<Vec<String>, String>>>,
-    error: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum GrabberMode { Link, File }
-
-struct GrabberBatch {
-    receiver: Option<Receiver<crate::batch_grabber::Event>>,
-    types: String,
-    base_dir: PathBuf,
-    source: String,
-    total: usize,
-    scanned: usize,
-    added: usize,
-    errors: Vec<String>,
-}
-
-fn grabber_matches(link: &str, types: &str) -> bool {
-    let name = net::file_name_from_url(link);
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    types.split_whitespace().any(|t| extension_matches(&t.trim_start_matches('.').to_ascii_lowercase(), &ext))
+    /// The name or category was chosen (by the browser or the user), so the probe leaves it alone.
+    name_fixed: bool,
+    category_fixed: bool,
 }
 
 struct Shot {
@@ -211,11 +190,24 @@ pub struct App {
     retry_counts: HashMap<u64, u32>,
     exit_requested: bool,
     marquee_from: Option<egui::Pos2>,
-    grabber: Option<Grabber>,
-    grabber_batch: Option<GrabberBatch>,
-    batch_form_open: bool,
-    batch_types: String,
+    site_grabber: Option<Grabber>,
+    list_grabber: Option<Grabber>,
     grabber_menu: egui::menu::MenuRootManager,
+    open_grabbed: bool,
+    /// Requests of the browser extension that wait for the info window to be free.
+    incoming: VecDeque<AddRequest>,
+    /// Downloads paused by hand: queues and the automatic retry leave them alone.
+    held: HashSet<u64>,
+    /// Downloads that ran since the program was last idle.
+    ran: HashSet<u64>,
+    auto_retries: HashMap<u64, u32>,
+    retry_at: HashMap<u64, Instant>,
+    /// Sorted column of the list and whether it is descending.
+    sort: Option<(usize, bool)>,
+    /// Frames left before a start with `--minimized` goes to the tray.
+    hide_after: u8,
+    checksum: Option<(u64, Receiver<String>)>,
+    checksum_text: Option<(u64, String)>,
     tell_friend: bool,
     about: bool,
     confirm_delete: Option<(Vec<u64>, bool)>,
@@ -249,8 +241,10 @@ fn pick_folder(start: &Path) -> Option<PathBuf> {
         use std::os::windows::process::CommandExt;
         const NO_WINDOW: u32 = 0x08000000;
         let start_str = start.display().to_string().replace('\'', "''");
+        // without this PowerShell answers in the console code page and Persian folder names are lost
         let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             Add-Type -AssemblyName System.Windows.Forms; \
              $f = New-Object System.Windows.Forms.FolderBrowserDialog; \
              $f.SelectedPath = '{}'; \
              if ($f.ShowDialog() -eq 'OK') {{ Write-Output $f.SelectedPath }}",
@@ -277,9 +271,10 @@ fn set_run_on_startup(enabled: bool) {
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         if enabled {
             if let Ok(exe) = std::env::current_exe() {
-                let path_str = exe.display().to_string();
+                // quoted for paths with spaces; a start with Windows goes straight to the tray
+                let value = format!("\"{}\" --minimized", exe.display());
                 let _ = std::process::Command::new("reg")
-                    .args(["add", key, "/v", "IranDownloadManager", "/t", "REG_SZ", "/d", &path_str, "/f"])
+                    .args(["add", key, "/v", "IranDownloadManager", "/t", "REG_SZ", "/d", &value, "/f"])
                     .creation_flags(NO_WINDOW)
                     .output();
             }
@@ -309,16 +304,33 @@ fn startup_is_registered() -> bool {
     false
 }
 
+/// Opens a file with its program (`open`) or shows the "Open with" list (`openas`).
+#[cfg(windows)]
+fn shell_execute(verb: &str, path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(hwnd: usize, operation: *const u16, file: *const u16, parameters: *const u16, directory: *const u16, show: i32) -> isize;
+    }
+    const SHOW_NORMAL: i32 = 1;
+    let verb: Vec<u16> = verb.encode_utf16().chain(Some(0)).collect();
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both texts are zero terminated and live until the call returns
+    unsafe {
+        ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SHOW_NORMAL);
+    }
+}
+
 fn open_in_shell(path: &Path, select: bool) {
     #[cfg(windows)]
     {
-        let mut cmd = std::process::Command::new("explorer");
         if select {
-            cmd.arg(format!("/select,{}", path.display()));
+            use std::os::windows::process::CommandExt;
+            // Explorer wants the quotes around the path only: /select,"C:\a b\file"
+            let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
         } else {
-            cmd.arg(path);
+            shell_execute("open", path);
         }
-        let _ = cmd.spawn();
     }
     #[cfg(not(windows))]
     {
@@ -339,21 +351,112 @@ fn apply_runtime_settings(s: &Settings) {
     i18n::set_language(s.language);
 }
 
+/// The arguments for `cmd`. The path travels in a variable that is expanded late, so a file name
+/// with characters such as `&` stays text and cannot run another command.
+fn scanner_command_line(command: &str) -> String {
+    let command = command.replace("\"{path}\"", "{path}").replace("{path}", "\"!IDM_FILE!\"");
+    format!("/V:ON /S /C \"{command}\"")
+}
+
 /// Runs the user's virus scanner (or any program) on a finished file; `{path}` is replaced.
 fn run_after_download(command: &str, path: &Path) {
     let command = command.trim();
     if command.is_empty() {
         return;
     }
-    let line = command.replace("{path}", &path.display().to_string());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const NO_WINDOW: u32 = 0x08000000;
-        let _ = std::process::Command::new("cmd").args(["/C", &line]).creation_flags(NO_WINDOW).spawn();
+        // raw_arg: the usual quoting of arguments is not understood by cmd
+        let _ = std::process::Command::new("cmd").raw_arg(scanner_command_line(command)).env("IDM_FILE", path).creation_flags(NO_WINDOW).spawn();
     }
     #[cfg(not(windows))]
-    let _ = std::process::Command::new("sh").args(["-c", &line]).spawn();
+    let _ = std::process::Command::new("sh").args(["-c", &command.replace("{path}", &path.display().to_string())]).spawn();
+}
+
+/// Asks Windows (certutil) for the SHA-256 of a file.
+fn sha256_of(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x08000000;
+        let Ok(out) = std::process::Command::new("certutil").arg("-hashfile").arg(path).arg("SHA256").creation_flags(NO_WINDOW).output() else {
+            return "certutil could not be started".into();
+        };
+        return parse_hash(&String::from_utf8_lossy(&out.stdout)).unwrap_or_else(|| "The checksum could not be calculated".into());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        "Only available on Windows".into()
+    }
+}
+
+/// The line of certutil output that holds the hash (older versions put spaces between the bytes).
+fn parse_hash(output: &str) -> Option<String> {
+    output.lines().map(|line| line.chars().filter(|c| !c.is_whitespace()).collect::<String>()).find(|line| line.len() == 64 && line.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Answers that will not change by asking again.
+fn permanent_error(message: &str) -> bool {
+    ["401", "403", "404", "410"].iter().any(|code| message == format!("Server answered {code}"))
+}
+
+/// `name`, or `name (2)`, `name (3)`... until `taken` says it is free.
+fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    (2..).map(|i| format!("{stem} ({i}){ext}")).find(|candidate| !taken(candidate)).unwrap_or_else(|| name.to_string())
+}
+
+/// A numbered range such as `file[001-120].zip`: one address per number, padded like the first one.
+fn expand_range(url: &str) -> Option<Vec<String>> {
+    if !net::looks_like_url(url) {
+        return None;
+    }
+    let open = url.find('[')?;
+    let close = open + url[open..].find(']')?;
+    let (from, to) = url[open + 1..close].split_once('-')?;
+    let is_number = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    if !is_number(from) || !is_number(to) {
+        return None;
+    }
+    let (first, last): (u32, u32) = (from.parse().ok()?, to.parse().ok()?);
+    if last < first || last - first >= 1000 {
+        return None;
+    }
+    let width = if from.starts_with('0') { from.len() } else { 0 };
+    Some((first..=last).map(|n| format!("{}{n:0width$}{}", &url[..open], &url[close + 1..])).collect())
+}
+
+/// The addresses typed into "Add URL": a numbered range, or one or more pasted links.
+fn batch_urls(text: &str) -> Vec<String> {
+    expand_range(text.trim()).unwrap_or_else(|| urls_in_text(text))
+}
+
+/// Order of two rows by a column of the list.
+fn compare_rows(a: &Download, b: &Download, column: usize) -> std::cmp::Ordering {
+    // "Dec 25 13:00:00": the month name has to become a number first
+    let when = |text: &str| {
+        let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|m| text.starts_with(m));
+        (month, text.get(4..).unwrap_or("").to_string())
+    };
+    match column {
+        0 => a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()),
+        1 => a.size.cmp(&b.size),
+        2 => a.progress().unwrap_or(0.0).total_cmp(&b.progress().unwrap_or(0.0)),
+        3 => a.time_left_secs().cmp(&b.time_left_secs()),
+        4 => a.speed.total_cmp(&b.speed),
+        5 => when(&a.last_try).cmp(&when(&b.last_try)),
+        6 => (a.in_queue, a.queue_id).cmp(&(b.in_queue, b.queue_id)),
+        _ => a.description.to_lowercase().cmp(&b.description.to_lowercase()),
+    }
 }
 
 /// Opens (or saves to) a file chosen in the Windows file dialog.
@@ -380,7 +483,8 @@ fn pick_file_with_filter(save: bool, default_name: &str, filter: &str) -> Option
         const NO_WINDOW: u32 = 0x08000000;
         let class = if save { "SaveFileDialog" } else { "OpenFileDialog" };
         let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             Add-Type -AssemblyName System.Windows.Forms; \
              $f = New-Object System.Windows.Forms.{class}; \
              $f.Filter = '{}'; \
              $f.FileName = '{}'; \
@@ -417,9 +521,7 @@ fn stream_file_name(url: &str, name: &str) -> String {
 
 fn open_with(path: &Path) {
     #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("rundll32").arg("shell32.dll,OpenAs_RunDLL").arg(path).spawn();
-    }
+    shell_execute("openas", path);
     #[cfg(not(windows))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
@@ -472,10 +574,35 @@ fn valid_time(t: &str) -> bool {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, server_rx: Receiver<AddRequest>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, server_rx: Receiver<AddRequest>, start_hidden: bool) -> Self {
         let shot = screenshot.map(|path| Shot { path, frames: 0 });
-        let data_path = if shot.is_some() { std::env::var_os("IDM_SHOT_DATA").map(PathBuf::from) } else { data_path() };
-        let mut saved: SavedState = data_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut data_path = if shot.is_some() { std::env::var_os("IDM_SHOT_DATA").map(PathBuf::from) } else { data_path() };
+        let mut notice = None;
+        let mut saved = match data_path.as_ref().map(std::fs::read_to_string) {
+            None => SavedState::default(),
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => SavedState::default(),
+            Some(Err(e)) => {
+                // a list that cannot be read must not be overwritten
+                notice = Some(format!("The download list could not be read, so nothing is saved this time: {e}"));
+                data_path = None;
+                SavedState::default()
+            }
+            Some(Ok(text)) => {
+                let (state, problems) = SavedState::load(&text);
+                if problems > 0 {
+                    if let Some(path) = &data_path {
+                        let copy = path.with_file_name(format!("downloads-backup-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+                        if std::fs::write(&copy, &text).is_ok() {
+                            notice = Some(format!("Part of the saved list could not be read. The old file was kept as {}", copy.display()));
+                        } else {
+                            notice = Some("Part of the saved list could not be read and no copy could be made, so nothing is saved this time.".to_string());
+                            data_path = None;
+                        }
+                    }
+                }
+                state
+            }
+        };
         saved.settings.run_on_startup = startup_is_registered();
         saved.settings.decrypt_secrets();
         saved.settings.migrate_schedule();
@@ -517,7 +644,7 @@ impl App {
             samples: HashMap::new(),
             statuses: HashMap::new(),
             add_url: None,
-            notice: None,
+            notice,
             drag_anchor: None,
             row_drag: Vec::new(),
             last_clicked: None,
@@ -549,11 +676,19 @@ impl App {
             retry_counts: HashMap::new(),
             exit_requested: false,
             marquee_from: None,
-            grabber: None,
-            grabber_batch: None,
-            batch_form_open: false,
-            batch_types: Category::ALL.iter().map(|c| c.extensions()).collect::<Vec<_>>().join(" "),
+            site_grabber: None,
+            list_grabber: None,
             grabber_menu: Default::default(),
+            open_grabbed: true,
+            incoming: VecDeque::new(),
+            held: HashSet::new(),
+            ran: HashSet::new(),
+            auto_retries: HashMap::new(),
+            retry_at: HashMap::new(),
+            sort: None,
+            hide_after: if start_hidden { 3 } else { 0 },
+            checksum: None,
+            checksum_text: None,
             tell_friend: false,
             about: false,
             confirm_delete: None,
@@ -596,11 +731,13 @@ impl App {
     fn new_download(&mut self, url: &str, file_name: &str, category: Category, save_dir: PathBuf, description: String, probe: Option<&ProbeInfo>) -> Handle {
         let id = self.next_id;
         self.next_id += 1;
+        let file_name = self.free_file_name(&save_dir, &net::sanitize_file_name(file_name));
         let d = Download {
             priority: DownloadPriority::Normal,
+            source: Source::Manual,
             id,
             url: url.trim().to_string(),
-            file_name: net::sanitize_file_name(file_name),
+            file_name,
             save_dir,
             category,
             size: probe.and_then(|p| p.size),
@@ -628,9 +765,19 @@ impl App {
         h
     }
 
+    /// `name`, changed when another download or a file on disk already uses it in this folder:
+    /// two downloads must never share one temporary file.
+    fn free_file_name(&self, dir: &Path, name: &str) -> String {
+        let used: HashSet<String> = self.downloads.iter().filter_map(|h| { let d = h.d.lock().unwrap(); (d.save_dir == dir).then(|| d.file_name.to_lowercase()) }).collect();
+        free_name(name, |candidate| used.contains(&candidate.to_lowercase()) || dir.join(candidate).exists() || dir.join(format!("{candidate}.part")).exists())
+    }
+
     /// Adds a download without the info window (Options > Downloads).
     fn add_direct(&mut self, url: &str, file_name: &str, description: String) {
         let url = url.trim();
+        if self.settings.duplicate_action == DuplicateAction::Skip && self.downloads.iter().any(|h| h.d.lock().unwrap().url == url) {
+            return;
+        }
         let name = stream_file_name(url, &if file_name.is_empty() { net::file_name_from_url(url) } else { file_name.to_string() });
         let category = Category::for_file(&name);
         let dir = self.settings.folder_for(category);
@@ -677,6 +824,8 @@ impl App {
             waiting: if is_stream { None } else { Some(rx) },
             error: None,
             duplicate,
+            name_fixed: false,
+            category_fixed: false,
         });
     }
 
@@ -684,22 +833,44 @@ impl App {
         self.downloads.iter().filter(|h| self.selected.contains(&h.d.lock().unwrap().id)).cloned().collect()
     }
 
+    /// A start asked for by the user.
+    fn resume(&mut self, h: &Handle) {
+        let id = h.d.lock().unwrap().id;
+        self.held.remove(&id);
+        self.auto_retries.remove(&id);
+        self.retry_at.remove(&id);
+        engine::start(h);
+    }
+
+    /// A stop asked for by the user: nothing starts the file again by itself.
+    fn pause(&mut self, h: &Handle) {
+        let id = h.d.lock().unwrap().id;
+        self.held.insert(id);
+        self.retry_at.remove(&id);
+        engine::stop(h);
+    }
+
     fn resume_selected(&mut self) {
         for h in self.selected_handles() {
-            engine::start(&h);
+            self.resume(&h);
         }
     }
 
     fn stop_selected(&mut self) {
         for h in self.selected_handles() {
-            engine::stop(&h);
+            self.pause(&h);
         }
     }
 
     fn stop_all(&mut self) {
         self.queues_running.clear();
-        for h in &self.downloads {
-            engine::stop(h);
+        self.retry_at.clear();
+        for h in self.downloads.clone() {
+            if h.d.lock().unwrap().is_running() {
+                self.pause(&h);
+            } else {
+                engine::stop(&h);
+            }
         }
     }
 
@@ -748,6 +919,7 @@ impl App {
             let d = h.d.lock().unwrap();
             if d.queue_id == id {
                 self.retry_counts.remove(&d.id);
+                self.held.remove(&d.id);
             }
         }
     }
@@ -839,6 +1011,7 @@ impl App {
             View::Unfinished(c) => d.status != Status::Complete && cat_ok(c),
             View::Finished(c) => d.status == Status::Complete && cat_ok(c),
             View::Queue(id) => d.in_queue && d.queue_id == id,
+            View::Grabber(source) => d.source != Source::Manual && source.is_none_or(|s| s == d.source),
         }
     }
 
@@ -857,9 +1030,21 @@ impl App {
                 *entry = (now, bytes);
             }
             any_running |= d.is_running();
+            if d.is_running() {
+                self.ran.insert(d.id);
+            }
             let prev = self.statuses.insert(d.id, d.status);
             if d.status == Status::Error && prev.is_some_and(|p| p != Status::Error) {
                 sound::play(&self.settings.sounds.failed);
+                // a running queue retries by its own schedule
+                let queued = d.in_queue && self.queues_running.contains(&d.queue_id);
+                let tries = self.auto_retries.get(&d.id).copied().unwrap_or(0);
+                if self.settings.auto_retry && !queued && !self.held.contains(&d.id) && tries < self.settings.auto_retries && !permanent_error(&d.message) {
+                    self.retry_at.insert(d.id, now + RETRY_AFTER);
+                }
+            }
+            if d.status == Status::Complete {
+                self.auto_retries.remove(&d.id);
             }
             if d.status == Status::Complete && prev.is_some_and(|p| p != Status::Complete) {
                 sound::play(&self.settings.sounds.complete);
@@ -883,6 +1068,19 @@ impl App {
             self.last_minute = minute;
         }
 
+        let due: Vec<u64> = self.retry_at.iter().filter(|(_, at)| now >= **at).map(|(id, _)| *id).collect();
+        for id in due {
+            self.retry_at.remove(&id);
+            let Some(h) = self.find(id) else { continue };
+            if h.d.lock().unwrap().status == Status::Error {
+                *self.auto_retries.entry(id).or_insert(0) += 1;
+                // so that a second failure is noticed even when it comes at once
+                self.statuses.insert(id, Status::Connecting);
+                engine::start(&h);
+            }
+        }
+
+        self.poll_grabbers();
         self.run_queues();
         if std::mem::take(&mut self.exit_requested) {
             self.really_exit = true;
@@ -910,30 +1108,48 @@ impl App {
 
         // Pick up downloads sent by the browser extension
         while let Ok(req) = self.server_rx.try_recv() {
-            if net::looks_like_url(&req.url) && !self.settings.show_start_dialog {
+            self.incoming.push_back(req);
+        }
+        while let Some(req) = self.incoming.pop_front() {
+            if !net::looks_like_url(&req.url) {
+                continue;
+            }
+            if req.grab {
+                self.open_site_grabber(&req.url);
+                crate::tray::show_main();
+                continue;
+            }
+            if !self.settings.show_start_dialog {
                 let description = if req.description.is_empty() { req.referrer.clone() } else { req.description.clone() };
                 self.add_direct(&req.url, &req.file_name, description);
                 continue;
             }
-            if net::looks_like_url(&req.url) && self.file_info.is_none() {
-                // Only the info window comes up; the main window stays where it is (even in the tray)
-                self.open_file_info(req.url.clone());
-                // Pre-fill description with referrer so the user can see where it came from
-                if let Some(fi) = self.file_info.as_mut() {
-                    if !req.description.is_empty() {
-                        fi.description = req.description.clone();
-                    } else if !req.referrer.is_empty() {
-                        fi.description = req.referrer.clone();
-                    }
-                    if !req.file_name.is_empty() {
-                        fi.file_name = stream_file_name(&fi.url, &req.file_name);
-                    }
+            // one info window at a time: the other links wait for their turn
+            if self.file_info.is_some() {
+                self.incoming.push_front(req);
+                break;
+            }
+            // Only the info window comes up; the main window stays where it is (even in the tray)
+            self.open_file_info(req.url.clone());
+            // Pre-fill description with referrer so the user can see where it came from
+            if let Some(fi) = self.file_info.as_mut() {
+                if !req.description.is_empty() {
+                    fi.description = req.description.clone();
+                } else if !req.referrer.is_empty() {
+                    fi.description = req.referrer.clone();
+                }
+                if !req.file_name.is_empty() {
+                    fi.file_name = stream_file_name(&fi.url, &req.file_name);
+                    fi.category = Category::for_file(&fi.file_name);
+                    fi.save_dir = self.settings.folder_for(fi.category).display().to_string();
+                    fi.name_fixed = true;
                 }
             }
         }
 
         // Download quota: stop everything once the limit of the current time window is used up
-        let total: u64 = self.downloads.iter().map(|h| h.d.lock().unwrap().downloaded()).sum();
+        // bytes really transferred: the size of the list says nothing about this time window
+        let total = engine::TRANSFERRED.load(std::sync::atomic::Ordering::Relaxed);
         if self.settings.quota.enabled {
             if now.duration_since(self.quota_window_start) >= Duration::from_secs(self.settings.quota.hours * 3600) {
                 self.quota_window_start = now;
@@ -943,10 +1159,7 @@ impl App {
             self.quota_bytes += total.saturating_sub(self.quota_last_total);
             if !self.quota_hit && self.quota_bytes >= self.settings.quota.megabytes * 1024 * 1024 {
                 self.quota_hit = true;
-                for h in &self.downloads {
-                    engine::stop(h);
-                }
-                self.stop_queue();
+                self.stop_all();
             }
         } else {
             self.quota_hit = false;
@@ -968,12 +1181,15 @@ impl App {
 
         // "When done" action: fires once, when the last running download finishes
         let queue_waiting = !self.queues_running.is_empty() && self.downloads.iter().any(|h| { let d = h.d.lock().unwrap(); d.in_queue && d.status != Status::Complete });
-        if any_running || queue_waiting {
+        if any_running || queue_waiting || !self.retry_at.is_empty() {
             self.had_running = true;
         } else if self.had_running {
             self.had_running = false;
+            // pausing is not finishing: no shutdown when the user stopped one of these files
+            let paused = self.ran.drain().filter(|id| self.held.contains(id)).count() > 0;
             match self.after_all {
                 AfterAll::Nothing => {}
+                _ if paused => {}
                 AfterAll::ExitApp => {
                     self.really_exit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1000,7 +1216,8 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
-        ctx.request_repaint_after(if any_running { Duration::from_millis(250) } else { Duration::from_secs(1) });
+        let searching = self.site_grabber.as_ref().is_some_and(Grabber::searching) || self.list_grabber.as_ref().is_some_and(Grabber::searching);
+        ctx.request_repaint_after(if any_running || searching { Duration::from_millis(250) } else { Duration::from_secs(1) });
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1011,7 +1228,7 @@ impl App {
                     ui.close_menu();
                 }
                 ui.menu_button(tr("Grabber"), |ui| {
-                    if let Some(mode) = Self::grabber_menu_choices(ui) { self.show_grabber(mode); }
+                    if let Some(mode) = grabber::grabber_menu_choices(ui) { self.open_grabber(mode); }
                 });
                 if ui.button(tr("Add batch download from clipboard")).clicked() {
                     self.add_batch_from_clipboard();
@@ -1140,28 +1357,6 @@ impl App {
         self.add_url = Some(clip.trim().to_string());
     }
 
-    fn show_grabber(&mut self, mode: GrabberMode) {
-        match mode {
-            GrabberMode::Link => {
-                if self.grabber.is_none() {
-                    let types = Category::ALL.iter().map(|c| c.extensions()).collect::<Vec<_>>().join(" ");
-                    self.grabber = Some(Grabber { page: String::new(), source_page: String::new(), types, links: Vec::new(), waiting: None, error: None });
-                }
-            }
-            GrabberMode::File => self.batch_form_open = true,
-        }
-    }
-
-    fn grabber_menu_choices(ui: &mut egui::Ui) -> Option<GrabberMode> {
-        if ui.button(tr("Download from link")).clicked() {
-            ui.close_menu();
-            Some(GrabberMode::Link)
-        } else if ui.button(tr("Download from file")).clicked() {
-            ui.close_menu();
-            Some(GrabberMode::File)
-        } else { None }
-    }
-
     fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let has = !self.selected.is_empty();
         let any_running = self.downloads.iter().any(|h| h.d.lock().unwrap().is_running());
@@ -1204,11 +1399,11 @@ impl App {
             let mut grabber_choice = None;
             if let Some(root) = &*self.grabber_menu {
                 let (response, _) = root.show(&grabber_button, |ui| {
-                    grabber_choice = Self::grabber_menu_choices(ui);
+                    grabber_choice = grabber::grabber_menu_choices(ui);
                 });
                 egui::menu::MenuRoot::handle_menu_response(&mut self.grabber_menu, response);
             }
-            if let Some(mode) = grabber_choice { self.show_grabber(mode); }
+            if let Some(mode) = grabber_choice { self.open_grabber(mode); }
             if widgets::tool_button(ui, Icon::TellFriend, &tr("Tell a Friend"), true, theme).clicked() {
                 self.tell_friend = true;
             }
@@ -1235,8 +1430,8 @@ impl App {
         });
         ui.separator();
         let folder = Color32::from_rgb(200, 165, 60);
-        let snapshot: Vec<(Status, bool)> = self.downloads.iter().map(|h| { let d = h.d.lock().unwrap(); (d.status, d.in_queue) }).collect();
-        let count = |f: &dyn Fn(Status, bool) -> bool| snapshot.iter().filter(|(s, q)| f(*s, *q)).count();
+        let snapshot: Vec<(Status, bool, Source)> = self.downloads.iter().map(|h| { let d = h.d.lock().unwrap(); (d.status, d.in_queue, d.source) }).collect();
+        let count = |f: &dyn Fn(Status, bool) -> bool| snapshot.iter().filter(|(s, q, _)| f(*s, *q)).count();
         let groups: [(fn(Option<Category>) -> View, &str, bool); 3] = [(View::All, "All Downloads", self.open_all), (View::Unfinished, "Unfinished", self.open_unfinished), (View::Finished, "Finished", self.open_finished)];
         for (gi, (make, name, open)) in groups.into_iter().enumerate() {
             let n = match gi {
@@ -1264,9 +1459,49 @@ impl App {
                 }
             }
         }
-        ui.menu_button(tr("Grabber projects"), |ui| {
-            if let Some(mode) = Self::grabber_menu_choices(ui) { self.show_grabber(mode); }
+        let grabbed = snapshot.iter().filter(|(_, _, s)| *s != Source::Manual).count();
+        let label = if grabbed > 0 { format!("{} ({grabbed})", tr("Grabber projects")) } else { tr("Grabber projects") };
+        let mut open_mode = None;
+        let (clicked, arrow, resp) = widgets::tree_item(ui, 0, Some(self.open_grabbed), folder, &label, self.view == View::Grabber(None), theme);
+        if clicked {
+            self.view = View::Grabber(None);
+        }
+        if arrow {
+            self.open_grabbed = !self.open_grabbed;
+        }
+        resp.context_menu(|ui| {
+            if let Some(mode) = grabber::grabber_menu_choices(ui) {
+                open_mode = Some(mode);
+            }
         });
+        if self.open_grabbed {
+            for (source, name, mode) in [(Source::Site, "Websites", GrabberMode::Site), (Source::LinkList, "Link lists", GrabberMode::List)] {
+                let n = snapshot.iter().filter(|(_, _, s)| *s == source).count();
+                let label = if n > 0 { format!("{} ({n})", tr(name)) } else { tr(name) };
+                let (clicked, _, resp) = widgets::tree_item(ui, 1, None, Color32::from_rgb(0, 170, 190), &label, self.view == View::Grabber(Some(source)), theme);
+                if clicked {
+                    self.view = View::Grabber(Some(source));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button(tr("New search...")).clicked() {
+                        open_mode = Some(mode);
+                        ui.close_menu();
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                if ui.small_button(tr("Site grabber")).clicked() {
+                    open_mode = Some(GrabberMode::Site);
+                }
+                if ui.small_button(tr("Link list")).clicked() {
+                    open_mode = Some(GrabberMode::List);
+                }
+            });
+        }
+        if let Some(mode) = open_mode {
+            self.open_grabber(mode);
+        }
         let (_, arrow, resp) = widgets::tree_item(ui, 0, Some(self.open_queues), folder, &tr("Queues"), false, theme);
         if arrow {
             self.open_queues = !self.open_queues;
@@ -1386,7 +1621,15 @@ impl App {
                 self.selected.clear();
             }
         });
-        let rows: Vec<Download> = self.downloads.iter().map(|h| h.d.lock().unwrap().clone()).filter(|d| self.matches_view(d)).collect();
+        let mut rows: Vec<Download> = self.downloads.iter().map(|h| h.d.lock().unwrap().clone()).filter(|d| self.matches_view(d)).collect();
+        if let Some((column, descending)) = self.sort {
+            rows.sort_by(|a, b| {
+                let order = compare_rows(a, b, column);
+                if descending { order.reverse() } else { order }
+            });
+        }
+        let sort = self.sort;
+        let mut sort_click: Option<usize> = None;
         let mut clicked: Option<(u64, bool)> = None;
         let mut clicked_shift = false;
         let mut drag_start: Option<u64> = None;
@@ -1417,9 +1660,16 @@ impl App {
             .column(Column::remainder().clip(true))
             .header(22.0, |mut h| {
                 let hdr_color = widgets::palette(self.settings.theme).text_header;
-                for title in ["File Name", "Size", "Status", "Time left", "Transfer rate", "Last Try Date", "Queue", "Description"] {
+                for (column, title) in ["File Name", "Size", "Status", "Time left", "Transfer rate", "Last Try Date", "Queue", "Description"].into_iter().enumerate() {
                     let (rect, _) = h.col(|ui| {
-                        ui.label(RichText::new(tr(title)).color(hdr_color).strong());
+                        let arrow = match sort {
+                            Some((c, descending)) if c == column => if descending { " ⬇" } else { " ⬆" },
+                            _ => "",
+                        };
+                        let text = RichText::new(format!("{}{arrow}", tr(title))).color(hdr_color).strong();
+                        if ui.add(egui::Label::new(text).sense(egui::Sense::click())).clicked() {
+                            sort_click = Some(column);
+                        }
                     });
                     if title == "Size" {
                         size_rect = Some(rect);
@@ -1483,7 +1733,7 @@ impl App {
                     let running = d.is_running();
                     resp.context_menu(|ui| {
                         let mut item = |ui: &mut egui::Ui, label: &str, enabled: bool, key: &'static str| {
-                            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                            if ui.add_enabled(enabled, egui::Button::new(tr(label))).clicked() {
                                 context = Some((id, key));
                                 ui.close_menu();
                             }
@@ -1505,7 +1755,7 @@ impl App {
                         ui.add_enabled_ui(!complete, |ui| {
                             ui.menu_button(tr("Move to queue"), |ui| {
                                 for q in &queues {
-                                    if ui.button(&q.name).clicked() {
+                                    if ui.button(tr(&q.name)).clicked() {
                                         queue_move = Some((id, q.id));
                                         ui.close_menu();
                                     }
@@ -1518,12 +1768,12 @@ impl App {
                         item(ui, "Properties", true, "Properties");
                         ui.menu_button(tr("Download priority"), |ui| {
                             for (label, action) in [("High", "Priority high"), ("Normal", "Priority normal"), ("Low", "Priority low")] {
-                                item(ui, &tr(label), !complete, action);
+                                item(ui, label, !complete, action);
                             }
                         });
                         ui.menu_button(tr("On double-click:"), |ui| {
                             for (label, action) in [("Open file", "Double-click open file"), ("Open folder", "Double-click open folder"), ("Show progress", "Double-click progress")] {
-                                item(ui, &tr(label), true, action);
+                                item(ui, label, true, action);
                             }
                         });
                     });
@@ -1531,6 +1781,13 @@ impl App {
             });
         if let Some(r) = size_rect {
             self.size_col_x = Some((r.left(), r.width()));
+        }
+        if let Some(column) = sort_click {
+            self.sort = match self.sort {
+                Some((c, false)) if c == column => Some((column, true)),
+                Some((c, true)) if c == column => None,
+                _ => Some((column, false)),
+            };
         }
         let index_of = |id: u64| rows.iter().position(|d| d.id == id);
         if let Some((id, add)) = clicked {
@@ -1640,10 +1897,15 @@ impl App {
             self.context_action(id, action);
         }
         if let Some((id, qid)) = queue_move {
-            if let Some(h) = self.find(id) {
-                let mut d = h.d.lock().unwrap();
-                d.in_queue = true;
-                d.queue_id = qid;
+            let ids: Vec<u64> = if self.selected.contains(&id) { self.selected.iter().copied().collect() } else { vec![id] };
+            for id in ids {
+                if let Some(h) = self.find(id) {
+                    let mut d = h.d.lock().unwrap();
+                    if d.status != Status::Complete {
+                        d.in_queue = true;
+                        d.queue_id = qid;
+                    }
+                }
             }
         }
     }
@@ -1658,18 +1920,61 @@ impl App {
         }
     }
 
+    fn copy_links(&mut self, text: String) {
+        if let Some(c) = self.clipboard.as_mut() {
+            let _ = c.set_text(text.clone());
+        }
+        // our own copy must not be picked up by the clipboard watcher
+        self.last_clip = text;
+    }
+
+    /// A row menu action applied to every selected download.
+    fn selection_action(&mut self, action: &str) {
+        match action {
+            "Resume" => self.resume_selected(),
+            "Stop" => self.stop_selected(),
+            "Delete" => self.confirm_delete = Some((self.selected.iter().copied().collect(), false)),
+            "Copy URL" => {
+                let urls: Vec<String> = self.selected_handles().iter().map(|h| h.d.lock().unwrap().url.clone()).collect();
+                self.copy_links(urls.join("\r\n"));
+            }
+            _ => {
+                for h in self.selected_handles() {
+                    let mut d = h.d.lock().unwrap();
+                    if d.status == Status::Complete {
+                        continue;
+                    }
+                    match action {
+                        "Add to queue" => d.in_queue = true,
+                        "Remove from queue" => d.in_queue = false,
+                        "Priority high" => d.priority = DownloadPriority::High,
+                        "Priority low" => d.priority = DownloadPriority::Low,
+                        _ => d.priority = DownloadPriority::Normal,
+                    }
+                }
+                self.save_state();
+            }
+        }
+    }
+
     fn context_action(&mut self, id: u64, action: &str) {
+        // these act on the whole selection when the clicked row belongs to it
+        const GROUP: [&str; 9] = ["Resume", "Stop", "Add to queue", "Remove from queue", "Delete", "Copy URL", "Priority high", "Priority normal", "Priority low"];
+        if self.selected.len() > 1 && self.selected.contains(&id) && GROUP.contains(&action) {
+            self.selection_action(action);
+            return;
+        }
         let Some(h) = self.find(id) else { return };
         match action {
             "Open" => open_in_shell(&h.d.lock().unwrap().final_path(), false),
             "Open folder" => open_in_shell(&h.d.lock().unwrap().final_path(), true),
             "Resume" => {
-                engine::start(&h);
+                self.resume(&h);
                 if !self.progress.contains(&id) {
                     self.progress.push(id);
                 }
             }
-            "Stop" => engine::stop(&h),
+            "Stop" => self.pause(&h),
             "Show progress" => self.activate(id),
             "Add to queue" => h.d.lock().unwrap().in_queue = true,
             "Remove from queue" => h.d.lock().unwrap().in_queue = false,
@@ -1683,7 +1988,12 @@ impl App {
                     if d.is_running() {
                         return;
                     }
-                    for path in [d.temp_path(), d.final_path()] {
+                    let mut paths = vec![d.temp_path()];
+                    // an unfinished download has no file of its own under the final name
+                    if d.status == Status::Complete {
+                        paths.push(d.final_path());
+                    }
+                    for path in paths {
                         if let Err(e) = std::fs::remove_file(&path) {
                             if e.kind() != std::io::ErrorKind::NotFound {
                                 self.notice = Some(format!("{}: {e}", path.display()));
@@ -1692,11 +2002,12 @@ impl App {
                         }
                     }
                     d.parts.clear();
+                    d.hls = None;
                     d.size = None;
                     d.status = Status::Stopped;
                     d.message.clear();
                 }
-                engine::start(&h);
+                self.resume(&h);
                 if !self.progress.contains(&id) {
                     self.progress.push(id);
                 }
@@ -1704,10 +2015,7 @@ impl App {
             "Refresh address" => self.refresh_dlg = Some((id, h.d.lock().unwrap().url.clone())),
             "Copy URL" => {
                 let url = h.d.lock().unwrap().url.clone();
-                if let Some(c) = self.clipboard.as_mut() {
-                    let _ = c.set_text(url.clone());
-                }
-                self.last_clip = url;
+                self.copy_links(url);
             }
             "Properties" => self.props = Some(id),
             "Priority high" | "Priority normal" | "Priority low" => {
@@ -1788,12 +2096,17 @@ impl App {
     }
 
     fn import_list(&mut self) {
-        let Some(path) = pick_file(false, "") else { return };
+        if let Some(path) = pick_file(false, "") {
+            self.import_file(&path);
+        }
+    }
+
+    fn import_file(&mut self, path: &Path) {
         #[derive(serde::Deserialize)]
         struct Export {
             downloads: Vec<Download>,
         }
-        let text = match std::fs::read_to_string(&path) {
+        let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
                 self.notice = Some(format!("Import failed: {e}"));
@@ -1826,6 +2139,11 @@ impl App {
             if d.is_running() {
                 d.status = Status::Stopped;
             }
+            // the file comes from outside: a name like "..\x" must not leave the folder
+            d.file_name = net::sanitize_file_name(&d.file_name);
+            if d.status != Status::Complete {
+                d.file_name = self.free_file_name(&d.save_dir, &d.file_name);
+            }
             if !self.settings.queues.iter().any(|q| q.id == d.queue_id) {
                 d.queue_id = MAIN_QUEUE_ID;
             }
@@ -1839,6 +2157,7 @@ impl App {
         let Some(text) = &self.notice else { return };
         let mut ok = false;
         let closed = popup::dialog(ctx, "notice", tr("Iran Download Manager"), 440.0, |ui| {
+            ui.set_max_width(424.0);
             ui.label(text);
             ui.add_space(6.0);
             ok = ui.button(tr("    OK    ")).clicked();
@@ -1868,11 +2187,18 @@ impl App {
             return Err("The file name contains invalid characters".into());
         }
         let h = self.find(r.id).ok_or("Download not found")?;
+        let new_dir = PathBuf::from(dir);
+        let used = self.downloads.iter().any(|other| !std::sync::Arc::ptr_eq(other, &h) && {
+            let o = other.d.lock().unwrap();
+            o.save_dir == new_dir && o.file_name.to_lowercase() == name.to_lowercase()
+        });
+        if used {
+            return Err("Another download already uses this name".into());
+        }
         let mut d = h.d.lock().unwrap();
         if d.is_running() {
             return Err("Stop the download first".into());
         }
-        let new_dir = PathBuf::from(dir);
         let (from, to) = if d.status == Status::Complete {
             (d.final_path(), new_dir.join(name))
         } else {
@@ -1907,7 +2233,7 @@ impl App {
                 ui.end_row();
             });
             if let Some(e) = &r.error {
-                ui.colored_label(Color32::from_rgb(190, 40, 30), e);
+                ui.colored_label(Color32::from_rgb(190, 40, 30), tr(e));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -2015,6 +2341,12 @@ impl App {
                 });
             }
         }
+        if let Some((id, rx)) = &self.checksum {
+            if let Ok(text) = rx.try_recv() {
+                self.checksum_text = Some((*id, text));
+                self.checksum = None;
+            }
+        }
         if let Some((id, url, rx)) = &self.refresh_check {
             if let Ok(result) = rx.try_recv() {
                 let (id, url) = (*id, url.clone());
@@ -2055,6 +2387,7 @@ impl App {
         };
         let d = h.d.lock().unwrap().clone();
         let mut open = true;
+        let mut hash = false;
         let closed = popup::dialog(ctx, "props", tr("Properties"), 560.0, |ui| {
             egui::Grid::new("props").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                 let row = |ui: &mut egui::Ui, k: &str, v: String| {
@@ -2075,7 +2408,31 @@ impl App {
                 row(ui, "Last try", d.last_try.clone());
                 row(ui, "Description", d.description.clone());
             });
+            if d.status != Status::Complete {
+                return;
+            }
+            ui.add_space(6.0);
+            match &self.checksum_text {
+                Some((done, text)) if *done == id => {
+                    ui.horizontal(|ui| {
+                        ui.label("SHA-256:");
+                        ui.add(egui::TextEdit::singleline(&mut text.as_str()).desired_width(470.0));
+                    });
+                }
+                _ if self.checksum.is_some() => {
+                    ui.spinner();
+                }
+                _ => hash = ui.button(tr("Calculate SHA-256")).clicked(),
+            }
         });
+        if hash {
+            let path = d.final_path();
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(sha256_of(&path));
+            });
+            self.checksum = Some((id, rx));
+        }
         if closed { open = false; }
         if !open {
             self.props = None;
@@ -2095,8 +2452,7 @@ impl App {
         self.complete_dialogs(ctx);
         self.options_dialog(ctx);
         self.queue_window_dialog(ctx);
-        self.grabber_dialog(ctx);
-        self.batch_grabber_dialog(ctx);
+        self.grabber_windows(ctx);
         self.small_dialogs(ctx);
     }
 
@@ -2104,6 +2460,8 @@ impl App {
         let Some(url) = &mut self.add_url else { return };
         let mut ok = false;
         let mut cancel = false;
+        let batch = batch_urls(url);
+        let several = batch.len() > 1;
         let closed = popup::dialog(ctx, "add_url", tr("Enter new address to download"), 540.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr("Address:"));
@@ -2112,19 +2470,28 @@ impl App {
                     ok = true;
                 }
             });
+            ui.label(RichText::new(tr("You can paste several links, or use [001-120] for numbered files.")).small().weak());
+            if several {
+                ui.label(format!("{} {}", batch.len(), tr("files will be added to the main queue")));
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ok |= ui.add_enabled(net::looks_like_url(url), egui::Button::new(tr("    OK    "))).clicked();
+                ok |= ui.add_enabled(several || net::looks_like_url(url), egui::Button::new(tr("    OK    "))).clicked();
                 cancel = ui.button(tr("Cancel")).clicked();
             });
         });
         cancel |= closed;
-        if ok && net::looks_like_url(url) {
+        if cancel {
+            self.add_url = None;
+        } else if ok && several {
+            self.add_url = None;
+            let (added, skipped) = self.add_urls(batch, "Added as a group", true);
+            self.view = View::Queue(MAIN_QUEUE_ID);
+            self.notice = Some(format!("{added} address(es) added to the queue, {skipped} already in the list."));
+        } else if ok && net::looks_like_url(url) {
             let u = url.clone();
             self.add_url = None;
             self.open_file_info(u);
-        } else if cancel {
-            self.add_url = None;
         }
     }
 
@@ -2135,9 +2502,15 @@ impl App {
                 fi.waiting = None;
                 match res {
                     Ok(p) => {
-                        fi.file_name = p.file_name.clone();
+                        if !fi.name_fixed {
+                            fi.file_name = p.file_name.clone();
+                        } else if !fi.file_name.contains('.') {
+                            if let Some((_, ext)) = p.file_name.rsplit_once('.') {
+                                fi.file_name = format!("{}.{ext}", fi.file_name);
+                            }
+                        }
                         let c = Category::for_file(&fi.file_name);
-                        if c != fi.category {
+                        if !fi.category_fixed && c != fi.category {
                             fi.category = c;
                             fi.save_dir = self.settings.folder_for(c).display().to_string();
                         }
@@ -2176,6 +2549,7 @@ impl App {
                     }
                 });
                 if before != fi.category {
+                    fi.category_fixed = true;
                     fi.save_dir = self.settings.folder_for(fi.category).display().to_string();
                 }
                 ui.end_row();
@@ -2183,7 +2557,9 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut fi.save_dir).desired_width(430.0));
                 ui.end_row();
                 ui.label(tr("File name"));
-                ui.add(egui::TextEdit::singleline(&mut fi.file_name).desired_width(430.0));
+                if ui.add(egui::TextEdit::singleline(&mut fi.file_name).desired_width(430.0)).changed() {
+                    fi.name_fixed = true;
+                }
                 ui.end_row();
                 ui.label(tr("Description"));
                 ui.add(egui::TextEdit::singleline(&mut fi.description).desired_width(430.0));
@@ -2197,8 +2573,9 @@ impl App {
                         });
                     }
                     (Some(p), _, _) => {
-                        let resume = if p.resumable { "Yes" } else { "No" };
-                        ui.label(format!("{}   (resume capability: {resume})", p.size.map(widgets::fmt_size).unwrap_or_else(|| "Unknown".into())));
+                        let resume = tr(if p.resumable { "Yes" } else { "No" });
+                        let size = p.size.map(widgets::fmt_size).unwrap_or_else(|| tr("Unknown"));
+                        ui.label(format!("{size}   ({}: {resume})", tr("Resume capability")));
                     }
                     (_, Some(e), _) => {
                         ui.colored_label(Color32::from_rgb(190, 40, 30), e);
@@ -2210,7 +2587,7 @@ impl App {
                 ui.end_row();
             });
             if fi.duplicate {
-                ui.colored_label(Color32::from_rgb(170, 100, 0), "This address is already in the download list. It will be downloaded again.");
+                ui.colored_label(Color32::from_rgb(170, 100, 0), tr("This address is already in the download list. It will be downloaded again with a new name."));
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -2346,7 +2723,7 @@ impl App {
                         ui.label(d.time_left_secs().map(widgets::fmt_time_left).unwrap_or_default());
                         ui.end_row();
                         ui.label(tr("Resume capability"));
-                        ui.label(if d.parts.is_empty() && d.size.is_none() { "Unknown" } else if d.resumable { "Yes" } else { "No" });
+                        ui.label(tr(if d.parts.is_empty() && d.size.is_none() { "Unknown" } else if d.resumable { "Yes" } else { "No" }));
                         ui.end_row();
                     });
                     ui.add_space(6.0);
@@ -2354,7 +2731,7 @@ impl App {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let showing = self.details.contains(&id);
-                        if ui.button(if showing { "<< Hide details" } else { "Show details >>" }).clicked() {
+                        if ui.button(tr(if showing { "<< Hide details" } else { "Show details >>" })).clicked() {
                             if showing {
                                 self.details.remove(&id);
                             } else {
@@ -2363,7 +2740,7 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             cancel = ui.button(tr("Cancel")).clicked();
-                            toggle = ui.button(if d.is_running() { "Pause" } else { "Resume" }).clicked();
+                            toggle = ui.button(tr(if d.is_running() { "Pause" } else { "Resume" })).clicked();
                         });
                     });
                     if self.details.contains(&id) {
@@ -2391,10 +2768,10 @@ impl App {
             });
             if closed { open = false; }
             if toggle {
-                if d.is_running() { engine::stop(&h) } else { engine::start(&h) }
+                if d.is_running() { self.pause(&h) } else { self.resume(&h) }
             }
             if cancel {
-                engine::stop(&h);
+                self.pause(&h);
                 open = false;
             }
             if !open {
@@ -2591,6 +2968,11 @@ impl App {
                     });
                     ui.checkbox(&mut s.show_complete_dialog, tr("Show the \"Download complete\" window"));
                     ui.horizontal(|ui| {
+                        ui.checkbox(&mut s.auto_retry, tr("Retry a failed download after 30 seconds"));
+                        ui.add_enabled(s.auto_retry, egui::DragValue::new(&mut s.auto_retries).range(1..=100));
+                        ui.label(tr("times at most"));
+                    });
+                    ui.horizontal(|ui| {
                         ui.label(tr("On double-click:"));
                         egui::ComboBox::from_id_salt("double_click").selected_text(match s.double_click_action {
                             DoubleClickAction::OpenFile => tr("Open file"),
@@ -2747,7 +3129,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(tr("Main download folder"));
                         if ui.add(egui::TextEdit::singleline(&mut base).desired_width(600.0)).changed() {
-                            s.base_dir = PathBuf::from(base.trim());
+                            s.base_dir = PathBuf::from(&base);
                         }
                         if ui.button(tr("...")).clicked() {
                             if let Some(path) = pick_folder(&s.base_dir) {
@@ -2780,7 +3162,7 @@ impl App {
                             let current = s.folder_for(c);
                             let mut dir_str = current.display().to_string();
                             if ui.add_sized([360.0, 22.0], egui::TextEdit::singleline(&mut dir_str)).changed() {
-                                s.category_dirs.insert(c.name().to_string(), PathBuf::from(dir_str.trim()));
+                                s.category_dirs.insert(c.name().to_string(), PathBuf::from(&dir_str));
                             }
                             if ui.button(tr("...")).on_hover_text(tr("Browse folder")).clicked() {
                                 let start = s.folder_for(c);
@@ -2811,7 +3193,12 @@ impl App {
         }
         match result {
             Some(true) => {
-                let (new_settings, _) = self.options.take().unwrap();
+                let (mut new_settings, _) = self.options.take().unwrap();
+                // these change outside this window while it is open: keep their current values
+                new_settings.queues = self.settings.queues.clone();
+                new_settings.theme = self.settings.theme;
+                new_settings.grabber_types = self.settings.grabber_types.clone();
+                new_settings.tidy_folders(&self.settings.base_dir);
                 set_run_on_startup(new_settings.run_on_startup);
                 apply_runtime_settings(&new_settings);
                 self.settings = new_settings;
@@ -2820,232 +3207,6 @@ impl App {
             Some(false) => self.options = None,
             None => {}
         }
-    }
-
-    fn poll_grabber_batch(&mut self) {
-        use crate::batch_grabber::Event;
-        let events: Vec<_> = self.grabber_batch.as_ref()
-            .and_then(|b| b.receiver.as_ref())
-            .map(|rx| rx.try_iter().collect()).unwrap_or_default();
-        for event in events {
-            let Some(batch) = self.grabber_batch.as_mut() else { break };
-            match event {
-                Event::Started(total) => batch.total = total,
-                Event::Failed(error) => {
-                    batch.errors.push(error);
-                    batch.receiver = None;
-                }
-                Event::Done => batch.receiver = None,
-                Event::Page { page, result } => {
-                    batch.scanned += 1;
-                    let types = batch.types.clone();
-                    let dir = crate::batch_grabber::page_folder(&batch.base_dir, &page);
-                    match result {
-                        Err(error) => {
-                            if batch.errors.len() < 50 { batch.errors.push(format!("{page}: {error}")); }
-                        }
-                        Ok(links) => {
-                            let mut count = 0;
-                            let mut existing = HashSet::new();
-                            let mut names = HashSet::new();
-                            for h in &self.downloads {
-                                let d = h.d.lock().unwrap();
-                                if d.save_dir == dir {
-                                    existing.insert(d.url.clone());
-                                    names.insert(d.file_name.to_lowercase());
-                                }
-                            }
-                            for link in links.into_iter().filter(|l| grabber_matches(l, &types)) {
-                                if !existing.insert(link.clone()) { continue; }
-                                net::set_extra(&link, net::Extra { referer: page.clone(), ..Default::default() });
-                                let original = net::sanitize_file_name(&net::file_name_from_url(&link));
-                                let mut name = original.clone();
-                                let mut suffix = 1;
-                                while dir.join(&name).exists() || names.contains(&name.to_lowercase()) {
-                                    let (stem, ext) = original.rsplit_once('.').unwrap_or((&original, ""));
-                                    name = if ext.is_empty() { format!("{stem} ({suffix})") } else { format!("{stem} ({suffix}).{ext}") };
-                                    suffix += 1;
-                                }
-                                names.insert(name.to_lowercase());
-                                let h = self.new_download(&link, &name, Category::for_file(&name), dir.clone(), format!("Grabbed from {page}"), None);
-                                h.d.lock().unwrap().in_queue = false;
-                                count += 1;
-                            }
-                            if let Some(batch) = self.grabber_batch.as_mut() {
-                                if batch.added == 0 && count > 0 {
-                                    self.view = View::All(None);
-                                    self.search.clear();
-                                }
-                                batch.added += count;
-                            }
-                            if count > 0 { self.save_state(); }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn grabber_dialog(&mut self, ctx: &egui::Context) {
-        self.poll_grabber_batch();
-        if self.grabber_batch.as_ref().is_some_and(|b| b.receiver.is_some()) {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
-        let Some(g) = &mut self.grabber else { return };
-        if let Some(rx) = &g.waiting {
-            if let Ok(res) = rx.try_recv() {
-                g.waiting = None;
-                match res {
-                    Ok(links) => {
-                        g.error = links.is_empty().then(|| tr("No matching files were found on this page."));
-                        g.links = links.into_iter().map(|l| (true, l)).collect();
-                    }
-                    Err(e) => g.error = Some(e),
-                }
-            }
-        }
-        let mut open = true;
-        let mut add: Option<bool> = None;
-        let closed = popup::dialog(ctx, "grabber", tr("Download from link"), 660.0, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(tr("Start page"));
-                ui.add(egui::TextEdit::singleline(&mut g.page).desired_width(420.0).hint_text(tr("https://")));
-                if ui.add_enabled(g.waiting.is_none() && net::looks_like_url(&g.page), egui::Button::new(tr("Find files"))).clicked() {
-                    let (tx, rx) = channel();
-                    let page = g.page.trim().to_string();
-                    g.source_page = page.clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(net::grab_links(&page));
-                    });
-                    g.waiting = Some(rx);
-                    g.error = None;
-                    g.links.clear();
-                }
-            });
-            Self::grabber_types_ui(ui, &mut g.types);
-            ui.separator();
-            if g.waiting.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(tr("Exploring the page..."));
-                });
-            }
-            if let Some(e) = &g.error {
-                ui.colored_label(Color32::from_rgb(190, 40, 30), e);
-            }
-            let matching = g.links.iter().filter(|(_, link)| grabber_matches(link, &g.types)).count();
-            if !g.links.is_empty() && matching == 0 {
-                ui.label(tr("No matching files were found on this page."));
-            }
-            if matching > 0 {
-                ui.horizontal(|ui| {
-                    ui.label(format!("{} files found", matching));
-                    if ui.small_button(tr("Select all")).clicked() {
-                        g.links.iter_mut().for_each(|l| l.0 = true);
-                    }
-                    if ui.small_button(tr("Select none")).clicked() {
-                        g.links.iter_mut().for_each(|l| l.0 = false);
-                    }
-                });
-                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                    for (on, link) in &mut g.links {
-                        if !grabber_matches(link, &g.types) { continue; }
-                        ui.horizontal(|ui| {
-                            ui.checkbox(on, net::file_name_from_url(link));
-                            ui.label(RichText::new(link.as_str()).small().weak());
-                        });
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Download selected now")).clicked() {
-                        add = Some(true);
-                    }
-                    if ui.button(tr("Add selected to queue")).clicked() {
-                        add = Some(false);
-                    }
-                });
-            }
-        });
-        if closed { open = false; }
-        if let Some(now) = add {
-            let g = self.grabber.as_ref().unwrap();
-            let page = g.source_page.clone();
-            let chosen: Vec<String> = g.links.iter().filter(|l| l.0 && grabber_matches(&l.1, &g.types)).map(|l| l.1.clone()).collect();
-            let mut added = Vec::new();
-            for link in chosen {
-                if self.downloads.iter().any(|h| h.d.lock().unwrap().url == link) { continue; }
-                net::set_extra(&link, net::Extra { referer: page.clone(), ..Default::default() });
-                let name = net::file_name_from_url(&link);
-                let c = Category::for_file(&name);
-                let dir = self.settings.folder_for(c);
-                let h = self.new_download(&link, &name, c, dir, format!("Grabbed from {page}"), None);
-                let mut d = h.d.lock().unwrap();
-                d.in_queue = true;
-                added.push(d.id);
-            }
-            if now {
-                for id in &added {
-                    if let Some(h) = self.find(*id) { engine::start(&h); }
-                }
-            } else if self.settings.queue_panel_on_batch && self.settings.queues.len() > 1 && !added.is_empty() {
-                self.queue_pick = Some((added, MAIN_QUEUE_ID));
-            }
-            self.grabber = None;
-            self.view = View::Queue(MAIN_QUEUE_ID);
-        } else if !open {
-            self.grabber = None;
-        }
-    }
-
-    fn grabber_types_ui(ui: &mut egui::Ui, types: &mut String) {
-            ui.horizontal(|ui| {
-                ui.label(tr("File types"));
-                ui.add(egui::TextEdit::singleline(types).desired_width(500.0));
-            });
-            ui.label(RichText::new(tr("Type file extensions separated by space (e.g. avi mpg mpeg)")).small().weak());
-            ui.horizontal_wrapped(|ui| {
-                for ext in ["pdf", "zip", "rar", "7z", "mp4", "mkv", "mp3", "jpg", "png", "docx", "xlsx", "exe"] {
-                    let mut checked = types.split_whitespace().any(|t| t.trim_start_matches('.').eq_ignore_ascii_case(ext));
-                    if ui.checkbox(&mut checked, ext).changed() {
-                        let mut selected: Vec<String> = types.split_whitespace().map(str::to_string).collect();
-                        selected.retain(|t| !t.trim_start_matches('.').eq_ignore_ascii_case(ext));
-                        if checked { selected.push(ext.into()); }
-                        *types = selected.join(" ");
-                    }
-                }
-            });
-    }
-
-    fn batch_grabber_dialog(&mut self, ctx: &egui::Context) {
-        if !self.batch_form_open { return; }
-        let base_dir = self.settings.base_dir.clone();
-        let mut open = true;
-        egui::Window::new(tr("Download from file")).open(&mut open).default_width(640.0).constrain(true).show(ctx, |ui| {
-            Self::grabber_types_ui(ui, &mut self.batch_types);
-            let scanning = self.grabber_batch.as_ref().is_some_and(|b| b.receiver.is_some());
-            if ui.add_enabled(!scanning && !self.batch_types.trim().is_empty(), egui::Button::new(tr("Scan from text or Excel file..."))).clicked() {
-                let filter = "Text and spreadsheets (*.txt;*.csv;*.xlsx;*.xlsm;*.xls;*.xlsb;*.ods)|*.txt;*.csv;*.xlsx;*.xlsm;*.xls;*.xlsb;*.ods|All files (*.*)|*.*";
-                if let Some(file) = pick_file_with_filter(false, "", filter) {
-                    self.grabber_batch = Some(GrabberBatch {
-                        receiver: Some(crate::batch_grabber::scan_file(file.clone())),
-                        types: self.batch_types.clone(), base_dir: base_dir.clone(), source: file.display().to_string(),
-                        total: 0, scanned: 0, added: 0, errors: Vec::new(),
-                    });
-                }
-            }
-            if let Some(batch) = &mut self.grabber_batch {
-                ui.label(&batch.source);
-                ui.label(format!("{} / {} · {} {}", batch.scanned, batch.total, batch.added, tr("downloads added")));
-                if batch.receiver.is_some() {
-                    ui.spinner();
-                    ctx.request_repaint();
-                    if ui.button(tr("Stop scan")).clicked() { batch.receiver = None; }
-                }
-                for error in &batch.errors { ui.label(error); }
-            }
-        });
-        self.batch_form_open = open;
     }
 
     fn small_dialogs(&mut self, ctx: &egui::Context) {
@@ -3217,6 +3378,26 @@ impl eframe::App for App {
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && !ctx.wants_keyboard_input() && !self.selected.is_empty() && self.confirm_delete.is_none() {
             self.confirm_delete = Some((self.selected.iter().copied().collect(), false));
         }
+        // eframe shows the window after its first frames, so the move to the tray waits for that
+        if self.hide_after > 0 {
+            self.hide_after -= 1;
+            if self.hide_after == 0 {
+                crate::tray::hide_main();
+            }
+            ctx.request_repaint();
+        }
+        // a link file dropped on the window goes to the grabber, a saved list is imported
+        let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
+        if let Some(file) = dropped {
+            let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if ext == "json" {
+                self.import_file(&file);
+            } else if crate::link_list::INPUT_EXTENSIONS.contains(&ext.as_str()) {
+                self.open_link_file(&file);
+            } else {
+                self.notice = Some(tr("Drop a text or Excel file with links, or a saved download list."));
+            }
+        }
         self.tick(ctx);
         let menu_bg = widgets::palette(self.settings.theme).menu_bg;
         egui::TopBottomPanel::top("menu").frame(egui::Frame::new().fill(menu_bg)).show(ctx, |ui| self.menu_bar(ui, ctx));
@@ -3257,6 +3438,20 @@ impl eframe::App for App {
                     ui.separator();
                     ui.label(egui::RichText::new(tr("Queue running")).color(pal.progress_fill));
                 }
+                // a search goes on with its window closed: show it, and bring the window back on click
+                let mut reopen = None;
+                for (mode, grabber) in [(GrabberMode::Site, &self.site_grabber), (GrabberMode::List, &self.list_grabber)] {
+                    if let Some(g) = grabber.as_ref().filter(|g| g.searching()) {
+                        ui.separator();
+                        let text = format!("{} ({} {})", tr("Grabber is searching"), g.found_count(), tr("files found"));
+                        if ui.link(egui::RichText::new(text).color(pal.progress_fill)).clicked() {
+                            reopen = Some(mode);
+                        }
+                    }
+                }
+                if let Some(mode) = reopen {
+                    self.open_grabber(mode);
+                }
             });
         });
         egui::SidePanel::left("cats").resizable(true).default_width(200.0).frame(egui::Frame::new().fill(pal.sidebar_bg).stroke(egui::Stroke::new(1.0_f32, pal.border))).show(ctx, |ui| self.categories(ui));
@@ -3271,6 +3466,7 @@ impl eframe::App for App {
         }
         std::thread::sleep(Duration::from_millis(300));
         self.save_state();
+        crate::tray::remove_icon();
     }
 }
 
@@ -3282,5 +3478,39 @@ mod tests {
     fn urls_in_text_reads_one_link_per_line_without_duplicates() {
         let text = "https://c.com/a.mp4\r\n\r\nnot a link\r\nhttps://c.com/b.mp4\r\nhttps://c.com/a.mp4";
         assert_eq!(urls_in_text(text), ["https://c.com/a.mp4", "https://c.com/b.mp4"]);
+    }
+
+    #[test]
+    fn a_numbered_range_becomes_one_address_per_number() {
+        assert_eq!(batch_urls("https://a.com/p[08-10].zip"), ["https://a.com/p08.zip", "https://a.com/p09.zip", "https://a.com/p10.zip"]);
+        assert_eq!(batch_urls("https://a.com/p[9-10].zip"), ["https://a.com/p9.zip", "https://a.com/p10.zip"]);
+        assert_eq!(expand_range("https://a.com/p[10-1].zip"), None);
+        assert_eq!(expand_range("https://a.com/p[0-5000].zip"), None);
+        assert_eq!(expand_range("http://[::1]/file.zip"), None);
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number_before_the_extension() {
+        let taken = ["a.zip", "a (2).zip", "readme"];
+        let free = |name: &str| free_name(name, |candidate| taken.contains(&candidate));
+        assert_eq!(free("b.zip"), "b.zip");
+        assert_eq!(free("a.zip"), "a (3).zip");
+        assert_eq!(free("readme"), "readme (2)");
+    }
+
+    #[test]
+    fn the_scanner_receives_the_path_through_a_late_expanded_variable() {
+        assert_eq!(scanner_command_line("scan.exe -f {path}"), "/V:ON /S /C \"scan.exe -f \"!IDM_FILE!\"\"");
+        assert_eq!(scanner_command_line("\"C:\\a b\\s.exe\" \"{path}\""), "/V:ON /S /C \"\"C:\\a b\\s.exe\" \"!IDM_FILE!\"\"");
+    }
+
+    #[test]
+    fn parse_hash_reads_both_certutil_layouts() {
+        let hash = "0123456789abcdef".repeat(4);
+        let spaced: String = hash.as_bytes().chunks(2).map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>().join(" ");
+        for line in [hash.clone(), spaced] {
+            assert_eq!(parse_hash(&format!("SHA256 hash of file x:\r\n{line}\r\nCertUtil: done")), Some(hash.clone()));
+        }
+        assert_eq!(parse_hash("error"), None);
     }
 }
