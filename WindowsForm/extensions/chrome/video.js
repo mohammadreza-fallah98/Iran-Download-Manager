@@ -13,6 +13,9 @@
   let current = null;
   let hideTimer = null;
   let lastMove = 0;
+  const dismissed = new WeakMap(); // video -> the film its button was closed for
+  // a player often reuses one element for the next film, which gets the button again
+  const filmKey = v => (v.currentSrc || v.src || "") + " " + location.href;
 
   function build() {
     if (host) return;
@@ -22,10 +25,15 @@
     const style = document.createElement("style");
     style.textContent = `
         :host { all: initial; }
+        .row { display: inline-flex; direction: ltr; border-radius: 6px; box-shadow: 0 2px 8px rgba(0,0,0,.45); }
         .btn { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; background: #ff6611;
-               color: #fff; border-radius: 6px; font: 600 13px/18px sans-serif; cursor: pointer !important; box-shadow: 0 2px 8px rgba(0,0,0,.45);
-               user-select: none; transition: filter .12s, transform .12s; }
-        .btn:hover { filter: brightness(1.15); transform: translateY(-1px); }
+               color: #fff; border-radius: 6px 0 0 6px; font: 600 13px/18px sans-serif; cursor: pointer !important;
+               user-select: none; transition: filter .12s; }
+        .btn:hover { filter: brightness(1.15); }
+        .close { all: unset; box-sizing: border-box; padding: 6px 10px; background: #3c4043; color: #fff; border-radius: 0 6px 6px 0;
+                 font: 600 15px/18px sans-serif; cursor: pointer !important; user-select: none; }
+        .close:hover { background: #d93025; }
+        .btn:focus-visible, .close:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
         .panel { margin-top: 6px; min-width: 280px; max-width: 420px; background: #1f2330; color: #e8eaf0; border-radius: 8px;
                  box-shadow: 0 4px 16px rgba(0,0,0,.5); font: 12px/16px sans-serif; overflow: hidden; }
         .item { display: block; width: 100%; box-sizing: border-box; padding: 8px 12px; text-align: left; background: none; border: 0; color: inherit;
@@ -41,13 +49,23 @@
     btn.type = "button";
     btn.title = "Download with Iran Download Manager";
     btn.textContent = "⬇ Download this video";
+    const close = document.createElement("button");
+    close.className = "close";
+    close.type = "button";
+    close.title = "Close this button";
+    close.setAttribute("aria-label", "Close this button");
+    close.textContent = "×";
+    close.addEventListener("click", onClose);
+    const row = document.createElement("div");
+    row.className = "row";
+    row.append(btn, close);
     panel = document.createElement("div");
     panel.className = "panel";
     panel.hidden = true;
     toast = document.createElement("div");
     toast.className = "toast";
     toast.hidden = true;
-    root.append(style, btn, panel, toast);
+    root.append(style, row, panel, toast);
     btn.addEventListener("click", onButton);
     host.addEventListener("mouseenter", () => clearTimeout(hideTimer));
     host.addEventListener("mouseleave", scheduleHide);
@@ -65,6 +83,14 @@
     panel.hidden = true;
     toast.hidden = true;
     current = null;
+  }
+
+  function onClose(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (current) dismissed.set(current, filmKey(current));
+    clearTimeout(hideTimer);
+    hide();
   }
 
   function usable(v) {
@@ -88,7 +114,7 @@
     if (now - lastMove < 100) return;
     lastMove = now;
     for (const v of document.querySelectorAll("video")) {
-      if (!usable(v)) continue;
+      if (!usable(v) || dismissed.get(v) === filmKey(v)) continue;
       const r = v.getBoundingClientRect();
       if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
         if (current !== v || !host || host.style.display === "none") show(v);

@@ -33,15 +33,22 @@ const EXTRA_EXT = new Set([
   "mkv", "mp4", "webm", "mov", "avi", "flv", "m4v", "wmv", "mp3", "flac", "ogg", "wav", "aac", "m4a"
 ]);
 
-function isDownloadLink(url, anchor) {
+// A link the app takes over on click: it asks for a download, or its type is in the app's list
+function isTakenOver(url, anchor) {
   if (!config || !config.intercept) return false;
   if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) return false;
   if (siteExcluded(url)) return false;
-  // A link that asks for a download, or points to a file of a known type
   if (anchor && anchor.hasAttribute("download")) return true;
   const ext = getExt(url);
   if (!ext) return false;
-  return EXTRA_EXT.has(ext) || config.auto_extensions.split(/\s+/).filter(Boolean).some(p => extMatches(p.toLowerCase(), ext));
+  return config.auto_extensions.split(/\s+/).filter(Boolean).some(p => extMatches(p.toLowerCase(), ext));
+}
+
+// A link that gets a badge: the ones above, and other common file types
+function isDownloadLink(url, anchor) {
+  if (!config || !config.intercept) return false;
+  if (isTakenOver(url, anchor)) return true;
+  return /^https?:/.test(url) && EXTRA_EXT.has(getExt(url)) && !siteExcluded(url);
 }
 
 // True while the user holds the key that lets the browser handle the download itself
@@ -54,14 +61,29 @@ function blockKeyHeld(e) {
   }
 }
 
-function sendDownload(anchor) {
-  API.runtime.sendMessage({ type: "ADD_DOWNLOAD", url: anchor.href, referrer: location.href, fileName: "" });
+// Links given back to the browser because the app did not answer
+const handedBack = new WeakSet();
+
+async function sendDownload(anchor) {
+  try {
+    return await API.runtime.sendMessage({ type: "ADD_DOWNLOAD", url: anchor.href, referrer: location.href, fileName: "" });
+  } catch (_) {
+    return false;
+  }
+}
+
+// The app is not running: the click must still do what it would do without the extension
+function letBrowserHandle(anchor) {
+  API.runtime.sendMessage({ type: "BYPASS" });
+  handedBack.add(anchor);
+  anchor.click();
 }
 
 // Badges live in one layer outside the page's layout and are drawn on top of their links,
 // so the site's elements never move.
 const REPOSITION_MS = 500; // catches layout changes that fire no event (animations, lazy content)
-const badges = new Map(); // anchor -> badge button
+const badges = new Map(); // anchor -> badge
+const dismissed = new Set(); // addresses whose badge was closed on this page
 const injected = new WeakSet();
 const intercepted = new WeakSet();
 let layerHost = null;
@@ -75,14 +97,18 @@ function createLayer() {
   layerRoot = layerHost.attachShadow({ mode: "closed" });
   const style = document.createElement("style");
   style.textContent = `
-      button {
-        all: unset; box-sizing: border-box; position: fixed; white-space: nowrap; direction: ltr;
-        padding: 1px 6px; background: ${BADGE_COLOR}; color: #fff; border-radius: 3px;
-        font: 11px/16px sans-serif; cursor: pointer; user-select: none;
-        box-shadow: 0 1px 4px rgba(0,0,0,.4);
+      .badge {
+        position: fixed; display: inline-flex; white-space: nowrap; direction: ltr; overflow: hidden;
+        border-radius: 3px; box-shadow: 0 1px 4px rgba(0,0,0,.4); font: 11px/16px sans-serif;
       }
+      button {
+        all: unset; box-sizing: border-box; padding: 1px 6px; background: ${BADGE_COLOR}; color: #fff;
+        cursor: pointer; user-select: none;
+      }
+      button.close { padding: 1px 5px; background: #3c4043; }
       button:hover { filter: brightness(1.2); }
-      button:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+      button.close:hover { background: #d93025; }
+      button:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
   `;
   layerRoot.append(style);
   window.addEventListener("scroll", schedulePosition, { capture: true, passive: true });
@@ -90,18 +116,42 @@ function createLayer() {
   setInterval(schedulePosition, REPOSITION_MS);
 }
 
-function createBadge(anchor) {
-  // Built with DOM calls only
+// The "×" of a badge: no badge for this address until the page is loaded again
+function dismiss(href) {
+  dismissed.add(href);
+  for (const [anchor, badge] of badges) {
+    if (anchor.href !== href) continue;
+    badge.remove();
+    badges.delete(anchor);
+  }
+}
+
+function createButton(text, title, className, onClick) {
   const button = document.createElement("button");
   button.type = "button";
-  button.title = "Download with Iran Download Manager";
-  button.textContent = "⬇ IDM";
+  button.className = className;
+  button.title = title;
+  button.setAttribute("aria-label", title);
+  button.textContent = text;
   button.addEventListener("click", e => {
     e.preventDefault();
     e.stopPropagation();
-    sendDownload(anchor);
+    onClick();
   });
   return button;
+}
+
+function createBadge(anchor) {
+  // Built with DOM calls only
+  const badge = document.createElement("span");
+  badge.className = "badge";
+  badge.append(
+    createButton("⬇ IDM", "Download with Iran Download Manager", "get", async () => {
+      if (!(await sendDownload(anchor))) letBrowserHandle(anchor);
+    }),
+    createButton("×", "Close this icon", "close", () => dismiss(anchor.href))
+  );
+  return badge;
 }
 
 // The visible box of the link; some links have an empty box and only their children are drawn
@@ -135,7 +185,7 @@ function positionBadges() {
       continue;
     }
     const rect = visibleRect(anchor);
-    badge.style.display = rect ? "block" : "none";
+    badge.style.display = rect ? "inline-flex" : "none";
     if (!rect) continue;
     // Top-right corner, inside the link
     badge.style.left = `${Math.max(0, rect.right - badge.offsetWidth)}px`;
@@ -152,26 +202,35 @@ function schedulePosition() {
 function injectButton(anchor) {
   if (injected.has(anchor)) return;
   injected.add(anchor);
+  interceptClicks(anchor);
+  // closing a badge only removes the icon; the link keeps working as before
+  if (dismissed.has(anchor.href)) return;
 
   if (!layerHost) createLayer();
   const badge = createBadge(anchor);
   badges.set(anchor, badge);
   layerRoot.append(badge);
   schedulePosition();
+}
 
+function interceptClicks(anchor) {
   // A link that was removed and added again keeps its earlier click listener
   if (intercepted.has(anchor)) return;
   intercepted.add(anchor);
 
   // Intercept direct click on the link itself
-  anchor.addEventListener("click", e => {
+  anchor.addEventListener("click", async e => {
+    if (handedBack.delete(anchor)) return;
     if (blockKeyHeld(e)) {
       API.runtime.sendMessage({ type: "BYPASS" });
       return; // let the browser download it
     }
+    // Ctrl, Shift or middle clicks open tabs and windows: those stay with the browser
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (!isTakenOver(anchor.href, anchor)) return;
     e.preventDefault();
     e.stopPropagation();
-    sendDownload(anchor);
+    if (!(await sendDownload(anchor))) letBrowserHandle(anchor);
   }, true);
 }
 
@@ -184,6 +243,12 @@ function scanLinks() {
 API.runtime.sendMessage({ type: "GET_CONFIG" }).then(cfg => {
   config = cfg;
   scanLinks();
-  const observer = new MutationObserver(scanLinks);
+  // pages that change all the time are scanned at most a few times a second
+  let scanPending = false;
+  const observer = new MutationObserver(() => {
+    if (scanPending) return;
+    scanPending = true;
+    setTimeout(() => { scanPending = false; scanLinks(); }, 300);
+  });
   observer.observe(document.body, { childList: true, subtree: true });
 }).catch(() => {});
